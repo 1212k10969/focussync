@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="FocusSync" />
+  <meta name="theme-color" content="#0b0d12" />
+  <title>FocusSync · 隨機提示音專注</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icon-512.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="theme-auto">
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="top-bar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>FocusSync</h1>
+      </div>
+      <button id="top-sync-btn" class="sync-pill" type="button" title="點擊同步雲端紀錄">
+        <span class="dot"></span>
+        <span id="top-sync-label">本機模式</span>
+      </button>
+    </header>
+
+    <!-- PAGE 1: TIMER -->
+    <main id="page-timer" class="page active">
+      <section class="timer-card">
+        <div class="mode-switch">
+          <button id="mode-work" class="mode-btn active" type="button">專注模式</button>
+          <button id="mode-break" class="mode-btn" type="button">長休息</button>
+        </div>
+
+        <div class="ring-wrap">
+          <svg class="ring-svg" viewBox="0 0 220 220">
+            <circle class="ring-bg" cx="110" cy="110" r="98"></circle>
+            <circle id="ring-progress" class="ring-progress" cx="110" cy="110" r="98"
+              stroke-dasharray="615.75" stroke-dashoffset="0"></circle>
+          </svg>
+          <div class="ring-center">
+            <div id="time-display" class="time-display">90:00</div>
+            <div id="state-label" class="state-label">準備開始專注</div>
+          </div>
+        </div>
+
+        <div class="status-badges">
+          <span id="badge-today" class="badge highlight">今日完成：0 次</span>
+          <span id="badge-micro" class="badge">隨機微休息：3–5 分</span>
+          <span id="badge-keepalive" class="badge">鎖屏保活：待命</span>
+        </div>
+
+        <div class="controls">
+          <button id="btn-reset" class="btn btn-secondary" type="button" title="重設">↺ 重設</button>
+          <button id="btn-toggle" class="btn btn-primary" type="button">▶ 開始專注</button>
+          <button id="btn-test-micro" class="btn btn-secondary" type="button" title="立即試跑一次 10 秒微休息">🔔 試響</button>
+        </div>
+      </section>
+
+      <div class="quick-tip">
+        <strong>iPhone / iPad 鎖屏提示音說明：</strong><br />
+        開始專注後會自動啟動背景保活音軌，讓 iOS 鎖屏後仍會準時響起隨機微休息提示音。請確認手機側邊<strong>靜音開關未開啟</strong>（或已戴上耳機），並避免同時播放其他音樂 App 搶走音訊焦點。
+      </div>
+    </main>
+
+    <!-- PAGE 2: STATISTICS -->
+    <main id="page-stats" class="page">
+      <div class="card">
+        <div class="stats-toolbar">
+          <div class="segment" id="period-segment">
+            <button class="seg-btn active" data-period="day" type="button">天</button>
+            <button class="seg-btn" data-period="week" type="button">周</button>
+            <button class="seg-btn" data-period="month" type="button">月</button>
+            <button class="seg-btn" data-period="year" type="button">年</button>
+          </div>
+          <select id="stats-unit" class="unit-select" aria-label="統計單位">
+            <option value="time">時間</option>
+            <option value="count">數量</option>
+          </select>
+        </div>
+
+        <div class="date-nav">
+          <button id="stats-prev" type="button" aria-label="上一個區間">‹</button>
+          <div class="date-title">
+            <strong id="stats-date-label">2026年12月7日</strong> - <span id="stats-total-label">0 分鐘</span>
+          </div>
+          <button id="stats-next" type="button" aria-label="下一個區間">›</button>
+        </div>
+
+        <div id="chart-box" class="chart-box"></div>
+      </div>
+
+      <div class="summary-grid">
+        <div class="stat-card blue">
+          <div><span id="sum-sessions" class="stat-val">0</span><span class="stat-unit">次會話</span></div>
+          <div class="stat-name">總專注次數</div>
+        </div>
+        <div class="stat-card green">
+          <div><span id="sum-minutes" class="stat-val">0分鐘</span></div>
+          <div class="stat-name">總專注時長</div>
+        </div>
+        <div class="stat-card amber">
+          <div><span id="sum-avg" class="stat-val">0</span><span class="stat-unit">分鐘</span></div>
+          <div class="stat-name">平均時長</div>
+        </div>
+        <div class="stat-card red">
+          <div><span id="sum-streak" class="stat-val">0</span><span class="stat-unit">天紀錄</span></div>
+          <div class="stat-name">連續天數</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+          <strong style="font-size:14px;">最近跨裝置專注紀錄</strong>
+          <button id="btn-stats-sync" class="btn btn-secondary btn-sm" type="button">↻ 同步合併</button>
+        </div>
+        <div id="session-list" class="session-list">
+          <div style="font-size:13px;color:var(--text-secondary);text-align:center;padding:12px 0;">尚無專注紀錄</div>
+        </div>
+      </div>
+    </main>
+
+    <!-- PAGE 3: SETTINGS -->
+    <main id="page-settings" class="page">
+      <div class="section-title">計時與隨機微休息</div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">專注時長（分鐘）</div>
+            <div class="setting-desc">建議 90 分鐘或依習慣調整</div>
+          </div>
+          <input id="set-work-min" type="number" min="1" max="240" value="90" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">長休息時長（分鐘）</div>
+            <div class="setting-desc">完成專注後自動進入</div>
+          </div>
+          <input id="set-break-min" type="number" min="1" max="120" value="20" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">隨機提示音開關</div>
+            <div class="setting-desc">專注期間隨機觸發微休息提醒</div>
+          </div>
+          <label class="switch">
+            <input id="set-prompt-enabled" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">隨機間隔範圍（分鐘）</div>
+            <div class="setting-desc">預設每 3 ~ 5 分鐘隨機響一次</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <input id="set-min-interval" type="number" min="1" max="60" value="3" style="width:58px;" />
+            <span>~</span>
+            <input id="set-max-interval" type="number" min="1" max="60" value="5" style="width:58px;" />
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">微休息閉眼時長（秒）</div>
+            <div class="setting-desc">神經重放黃金時間建議 10 秒</div>
+          </div>
+          <input id="set-micro-sec" type="number" min="3" max="120" value="10" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">微休息全螢幕黑屏遮罩</div>
+            <div class="setting-desc">亮螢幕時自動黑屏倒數提醒閉眼</div>
+          </div>
+          <label class="switch">
+            <input id="set-blackout" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="section-title">iOS 鎖屏音訊保活</div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">啟用鎖屏保活音軌</div>
+            <div class="setting-desc">讓 iPhone / iPad 鎖屏後仍準時響起隨機提示音</div>
+          </div>
+          <label class="switch">
+            <input id="set-keepalive" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">背景保活音色</div>
+            <div class="setting-desc">可選幾乎無聲或輕柔專注白噪音</div>
+          </div>
+          <select id="set-ambient-type">
+            <option value="quiet">近乎無聲保活</option>
+            <option value="brown">柔和棕色噪音</option>
+            <option value="rain">輕柔細雨白噪</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">螢幕常亮（Wake Lock）</div>
+            <div class="setting-desc">放桌上使用時防止自動鎖屏</div>
+          </div>
+          <label class="switch">
+            <input id="set-wakelock" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="section-title">提示音與自訂音效（支援 mp3 / wav / m4a）</div>
+      <div class="card" id="sound-settings-card">
+        <!-- Rendered dynamically by app.js -->
+      </div>
+
+      <div class="section-title">雲端同步（與 Mac FocusSync 共用）</div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">啟用 GitHub 私密 Gist 同步</div>
+            <div class="setting-desc">免費永久保存，電腦、iPhone、iPad 自動合併統計</div>
+          </div>
+          <label class="switch">
+            <input id="set-sync-enabled" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row" style="flex-direction:column;align-items:stretch;">
+          <div class="setting-label">GitHub Token（僅需 gist 權限）</div>
+          <input id="set-gh-token" class="full-input" type="password" placeholder="ghp_... 或 github_pat_..." autocomplete="off" />
+        </div>
+        <div class="setting-row" style="flex-direction:column;align-items:stretch;">
+          <div class="setting-label">Gist ID（留空自動偵測與 Mac 同一份雲端）</div>
+          <input id="set-gist-id" class="full-input" type="text" placeholder="留空首次同步自動綁定" autocomplete="off" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">此裝置名稱</div>
+            <div class="setting-desc">會標記在統計清單中</div>
+          </div>
+          <input id="set-device-name" type="text" style="width:120px;text-align:center;" value="iPhone" />
+        </div>
+
+        <div class="row-actions">
+          <button id="btn-sync-now" class="btn btn-primary btn-sm" type="button">↻ 立即同步測試</button>
+          <button id="btn-import-code" class="btn btn-secondary btn-sm" type="button">📋 貼上 Mac 配置碼</button>
+          <button id="btn-add-demo" class="btn btn-secondary btn-sm" type="button">＋ 寫入1分測試紀錄</button>
+        </div>
+        <div class="row-actions">
+          <button id="btn-export-json" class="btn btn-secondary btn-sm" type="button">⬇ 匯出備份 JSON</button>
+          <button id="btn-import-json" class="btn btn-secondary btn-sm" type="button">⬆ 匯入備份 JSON</button>
+          <input id="import-json-file" class="hidden-file" type="file" accept=".json,application/json" />
+        </div>
+        <div id="sync-status-text" class="sync-status-text">尚未設定雲端同步（目前資料保存在本機）。</div>
+      </div>
+
+      <div class="section-title">外觀</div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">主題外觀</div>
+          </div>
+          <select id="set-theme">
+            <option value="auto">跟隨系統</option>
+            <option value="dark">深色模式</option>
+            <option value="light">淺色模式</option>
+          </select>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Bottom Tab Navigation -->
+  <nav class="tab-bar" aria-label="主導覽">
+    <button class="tab-btn active" data-tab="timer" type="button">
+      <span class="ico">⏱</span>
+      <span>專注</span>
+    </button>
+    <button class="tab-btn" data-tab="stats" type="button">
+      <span class="ico">📊</span>
+      <span>統計</span>
+    </button>
+    <button class="tab-btn" data-tab="settings" type="button">
+      <span class="ico">⚙️</span>
+      <span>設定</span>
+    </button>
+  </nav>
+
+  <!-- Fullscreen Micro-Break Overlay -->
+  <div id="micro-overlay" class="micro-overlay">
+    <div id="micro-countdown" class="micro-circle">10</div>
+    <div class="micro-title">閉上眼睛，微休息一下</div>
+    <div class="micro-sub">大腦正在進行神經重放，聽到下一次提示音再回來專注</div>
+    <button id="btn-skip-micro" class="btn btn-secondary" type="button">提前結束微休息</button>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast"></div>
+
+  <!-- Real HTML Audio Elements for reliable iOS Lock-Screen Playback -->
+  <audio id="keepalive-audio" loop playsinline preload="auto"></audio>
+  <audio id="chime-audio" playsinline preload="auto"></audio>
+
+  <script src="./app.js"></script>
+</body>
+</html>
