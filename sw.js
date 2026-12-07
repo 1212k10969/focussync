@@ -1,4 +1,4 @@
-const CACHE_NAME = 'focussync-pwa-v3';
+const CACHE_NAME = 'focussync-pwa-v6';
 const ASSETS = [
   './',
   './index.html',
@@ -24,14 +24,18 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  // Never intercept non-GET or cross-origin requests (e.g. GitHub API, raw Gist voice downloads, redirects)
+  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  // Never cache GitHub API sync calls
-  if (url.hostname === 'api.github.com') {
+  if (url.origin !== self.location.origin) {
     return;
   }
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const fetchPromise = fetch(event.request)
+
+  // Network-first for HTML/JS/CSS so updates take effect immediately when online, offline fallback to cache
+  const isCoreCode = /\.(html|js|css)$/.test(url.pathname) || url.pathname.endsWith('/');
+  if (isCoreCode) {
+    event.respondWith(
+      fetch(event.request)
         .then((response) => {
           if (response && response.status === 200 && response.type === 'basic') {
             const clone = response.clone();
@@ -39,8 +43,12 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => cached);
-      return cached || fetchPromise;
-    })
+        .catch(() => caches.match(event.request).then((c) => c || new Response('', { status: 503 })))
+    );
+    return;
+  }
+
+  event.respondWith(
+    caches.match(event.request).then((cached) => cached || fetch(event.request))
   );
 });

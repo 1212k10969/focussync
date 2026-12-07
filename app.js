@@ -51,6 +51,61 @@
     { key: 'breakEnd', title: '長休息結束', desc: '準備開始下一輪', defaultSound: 'Piano' }
   ];
 
+  const BUILTIN_MODES = [
+    {
+      id: 'random_default',
+      name: '隨機提示音（預設）',
+      workMinutes: 90,
+      breakMinutes: 20,
+      stopwatchMode: false,
+      promptEnabled: true,
+      minInterval: 3,
+      maxInterval: 5,
+      microBreakSeconds: 10,
+      promptAlgorithm: 'adaptive',
+      builtin: true
+    },
+    {
+      id: 'pomodoro',
+      name: '傳統番茄鐘法',
+      workMinutes: 25,
+      breakMinutes: 5,
+      stopwatchMode: false,
+      promptEnabled: false,
+      minInterval: 3,
+      maxInterval: 5,
+      microBreakSeconds: 10,
+      promptAlgorithm: 'adaptive',
+      builtin: true
+    },
+    {
+      id: 'anti_distract',
+      name: '防走神模式',
+      workMinutes: 50,
+      breakMinutes: 10,
+      stopwatchMode: false,
+      promptEnabled: true,
+      minInterval: 1,
+      maxInterval: 3,
+      microBreakSeconds: 8,
+      promptAlgorithm: 'classic',
+      builtin: true
+    },
+    {
+      id: 'flow_stopwatch',
+      name: '心流正計時模式',
+      workMinutes: 90,
+      breakMinutes: 20,
+      stopwatchMode: true,
+      promptEnabled: true,
+      minInterval: 3,
+      maxInterval: 5,
+      microBreakSeconds: 10,
+      promptAlgorithm: 'adaptive',
+      builtin: true
+    }
+  ];
+
   // ==============================
   // IndexedDB for Personal Voice Library Blobs
   // ==============================
@@ -239,9 +294,13 @@
   const defaultSettings = {
     workMinutes: 90,
     breakMinutes: 20,
+    stopwatchMode: false,
+    activeModeId: 'random_default',
+    customModes: [],
     promptEnabled: true,
     minInterval: 3,
     maxInterval: 5,
+    promptAlgorithm: 'adaptive', // 'adaptive' (新專注算法) | 'classic' (真隨機算法)
     microBreakSeconds: 10,
     blackoutEnabled: true,
     keepaliveEnabled: true,
@@ -275,6 +334,8 @@
   let settings = loadJSON(STORAGE_SETTINGS, defaultSettings);
   settings.sounds = Object.assign({}, defaultSettings.sounds, settings.sounds || {});
   settings.customPools = settings.customPools || {};
+  settings.customModes = Array.isArray(settings.customModes) ? settings.customModes : [];
+  settings.stopwatchMode = Boolean(settings.stopwatchMode);
   for (const ev of SOUND_EVENTS) {
     if (settings.sounds[ev.key] === 'none') settings.sounds[ev.key] = '无';
   }
@@ -297,6 +358,8 @@
     running: false,
     remainingMs: settings.workMinutes * 60 * 1000,
     totalMs: settings.workMinutes * 60 * 1000,
+    elapsedMs: 0,
+    stopwatchAnchorMs: null,
     sessionStartIso: null,
     sessionEndAt: null,
     inMicroBreak: false,
@@ -621,10 +684,12 @@
     if (!('mediaSession' in navigator)) return;
     try {
       const title = timerState.inMicroBreak
-        ? '微休息中 · 閉眼放鬆 10 秒'
-        : (timerState.mode === 'work' ? 'FocusSync 專注中' : 'FocusSync 長休息中');
+        ? `微休息中 · 閉眼放鬆 ${settings.microBreakSeconds} 秒`
+        : (timerState.mode === 'work'
+            ? (settings.stopwatchMode ? 'FocusSync 正計時專注中' : 'FocusSync 專注中')
+            : 'FocusSync 長休息中');
       const artist = timerState.mode === 'work'
-        ? `隨機提示音每 ${settings.minInterval}–${settings.maxInterval} 分觸發`
+        ? (settings.promptEnabled ? `隨機提示音每 ${settings.minInterval}–${settings.maxInterval} 分觸發` : '純專注計時（無中途提示音）')
         : '休息結束將自動提醒';
 
       navigator.mediaSession.metadata = new MediaMetadata({
@@ -674,18 +739,215 @@
   }
 
   // ==============================
-  // Timer & Random Micro-Break Logic
+  // Focus Mode Presets (隨機提示音 / 傳統番茄鐘法 / 防走神 / 心流正計時 / 自訂)
   // ==============================
+  function getAllModes() {
+    return [...BUILTIN_MODES, ...(settings.customModes || [])];
+  }
+
+  function modeSubtitle(m) {
+    const timePart = m.stopwatchMode
+      ? `正計時 00:00 起 · 休 ${m.breakMinutes} 分`
+      : `${m.workMinutes} 分專注 / ${m.breakMinutes} 分休息`;
+    const microPart = m.promptEnabled
+      ? `${m.promptAlgorithm === 'adaptive' ? '新專注算法' : '真隨機'} ${m.minInterval}–${m.maxInterval} 分`
+      : '關閉隨機提醒';
+    return `${timePart} · ${microPart}`;
+  }
+
+  function applyModePreset(modeId) {
+    const mode = getAllModes().find((m) => m.id === modeId);
+    if (!mode) return;
+    settings.activeModeId = mode.id;
+    settings.workMinutes = mode.workMinutes;
+    settings.breakMinutes = mode.breakMinutes;
+    settings.stopwatchMode = Boolean(mode.stopwatchMode);
+    settings.promptEnabled = Boolean(mode.promptEnabled);
+    settings.minInterval = mode.minInterval;
+    settings.maxInterval = mode.maxInterval;
+    settings.microBreakSeconds = mode.microBreakSeconds;
+    settings.promptAlgorithm = mode.promptAlgorithm || 'adaptive';
+    saveSettings();
+    hydrateSettingsUI();
+    resetTimer('work');
+    showToast(`🎯 已切換為「${mode.name}」`);
+  }
+
+  function saveCurrentAsCustomMode(rawName) {
+    const name = (rawName || '').trim();
+    if (!name) {
+      showToast('請輸入自訂模式名稱');
+      return false;
+    }
+    const preset = {
+      id: 'custom_' + generateUUID().replace(/-/g, '').slice(0, 8),
+      name,
+      workMinutes: settings.workMinutes,
+      breakMinutes: settings.breakMinutes,
+      stopwatchMode: Boolean(settings.stopwatchMode),
+      promptEnabled: Boolean(settings.promptEnabled),
+      minInterval: settings.minInterval,
+      maxInterval: settings.maxInterval,
+      microBreakSeconds: settings.microBreakSeconds,
+      promptAlgorithm: settings.promptAlgorithm || 'adaptive',
+      builtin: false
+    };
+    settings.customModes.push(preset);
+    settings.activeModeId = preset.id;
+    saveSettings();
+    renderModePresets();
+    showToast(`✅ 已儲存自訂模式「${name}」`);
+    return true;
+  }
+
+  function deleteCustomMode(id) {
+    settings.customModes = (settings.customModes || []).filter((m) => m.id !== id);
+    if (settings.activeModeId === id) {
+      settings.activeModeId = '';
+    }
+    saveSettings();
+    renderModePresets();
+    showToast('已刪除自訂模式');
+  }
+
+  function markManualParameterEdit() {
+    if (settings.activeModeId) {
+      settings.activeModeId = '';
+      saveSettings();
+      renderModePresets();
+    }
+  }
+
+  function renderModePresets() {
+    const allModes = getAllModes();
+
+    // 1. Update quick dropdown on Timer page
+    const qSel = $('quick-mode-select');
+    if (qSel) {
+      const hasActive = allModes.some((m) => m.id === settings.activeModeId);
+      qSel.innerHTML =
+        allModes
+          .map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === settings.activeModeId ? 'selected' : ''}>${escapeHtml(m.name)}</option>`)
+          .join('') +
+        (!hasActive ? `<option value="" selected>自訂參數</option>` : '');
+    }
+
+    // 2. Render iOS-style 模式選擇 list on Settings page
+    const card = $('mode-presets-card');
+    if (!card) return;
+    card.innerHTML = `
+      <div class="mode-list">
+        ${allModes
+          .map((m) => {
+            const isActive = m.id === settings.activeModeId;
+            return `
+              <div class="mode-item ${isActive ? 'active' : ''}" data-apply-mode="${escapeHtml(m.id)}">
+                <div class="mode-item-main">
+                  <div class="mode-item-title">${escapeHtml(m.name)}</div>
+                  <div class="mode-item-sub">${escapeHtml(modeSubtitle(m))}</div>
+                </div>
+                <div class="mode-item-right">
+                  ${isActive ? '<span class="mode-check">✓</span>' : ''}
+                  ${!m.builtin ? `<button class="btn btn-danger btn-sm" data-del-mode="${escapeHtml(m.id)}" type="button" style="padding:4px 8px;">✕</button>` : ''}
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+      <div class="mode-add-row">
+        <input id="new-mode-name" type="text" placeholder="輸入名稱，儲存目前參數為新模式…" maxlength="24" />
+        <button id="btn-save-mode" class="btn btn-primary btn-sm" type="button">＋ 新增模式</button>
+      </div>
+    `;
+
+    card.querySelectorAll('[data-apply-mode]').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('[data-del-mode]')) return;
+        applyModePreset(row.getAttribute('data-apply-mode'));
+      });
+    });
+
+    card.querySelectorAll('[data-del-mode]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        deleteCustomMode(btn.getAttribute('data-del-mode'));
+      });
+    });
+
+    const inputEl = card.querySelector('#new-mode-name');
+    const saveBtn = card.querySelector('#btn-save-mode');
+    const doSave = () => {
+      if (saveCurrentAsCustomMode(inputEl.value)) {
+        inputEl.value = '';
+      }
+    };
+    saveBtn.addEventListener('click', doSave);
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') doSave();
+    });
+  }
+
+  // ==============================
+  // Timer & Random Micro-Break Logic (Classic + U-Curve Adaptive Focus Algorithm + Stopwatch)
+  // ==============================
+  function isWorkStopwatch() {
+    return timerState.mode === 'work' && Boolean(settings.stopwatchMode);
+  }
+
+  function computeRandomIntervalSec(nowMs) {
+    const minSec = Math.max(10, settings.minInterval * 60);
+    const maxSec = Math.max(minSec, settings.maxInterval * 60);
+
+    if (settings.promptAlgorithm !== 'adaptive') {
+      return minSec + Math.random() * (maxSec - minSec);
+    }
+
+    // U-Curve New Focus Algorithm (前密・中疏・後密)
+    let progress = 0;
+    if (isWorkStopwatch()) {
+      const elapsedMs = timerState.running && timerState.stopwatchAnchorMs != null
+        ? Math.max(0, nowMs - timerState.stopwatchAnchorMs)
+        : timerState.elapsedMs;
+      progress = Math.max(0, Math.min(1, elapsedMs / (90 * 60 * 1000)));
+    } else {
+      if (timerState.totalMs <= 0 || !timerState.sessionEndAt) {
+        return minSec + Math.random() * (maxSec - minSec);
+      }
+      const remainingMs = Math.max(0, timerState.sessionEndAt - nowMs);
+      progress = Math.max(0, Math.min(1, 1 - remainingMs / timerState.totalMs));
+    }
+    const span = Math.max(30, maxSec - minSec);
+
+    let low, high;
+    if (progress < 0.35) {
+      // Phase 1 (前 35%：暖機進入心流，提示較密集)
+      low = minSec;
+      high = minSec + 0.55 * span;
+    } else if (progress < 0.70) {
+      // Phase 2 (中段 35%~70%：深度心流巡航，減少打斷頻率)
+      low = minSec + 0.55 * span;
+      high = Math.max(maxSec, minSec + span) * 1.15;
+    } else {
+      // Phase 3 (後 30%：大腦抗疲勞期，重新提高微休息頻率)
+      low = minSec;
+      high = minSec + 0.50 * span;
+    }
+
+    const base = low + Math.random() * Math.max(5, high - low);
+    // Natural ±8% jitter so brain cannot anticipate exact timestamp
+    const jitter = 1 + (Math.random() * 0.16 - 0.08);
+    return Math.max(15, base * jitter);
+  }
+
   function scheduleNextMicroBreak(nowMs) {
     if (!settings.promptEnabled || timerState.mode !== 'work') {
       timerState.nextMicroBreakAt = null;
       return;
     }
-    const minSec = Math.max(10, settings.minInterval * 60);
-    const maxSec = Math.max(minSec, settings.maxInterval * 60);
-    const randomSec = minSec + Math.random() * (maxSec - minSec);
+    const randomSec = computeRandomIntervalSec(nowMs);
     const candidate = nowMs + randomSec * 1000;
-    if (timerState.sessionEndAt && candidate + settings.microBreakSeconds * 1000 >= timerState.sessionEndAt - 5000) {
+    if (!isWorkStopwatch() && timerState.sessionEndAt && candidate + settings.microBreakSeconds * 1000 >= timerState.sessionEndAt - 5000) {
       timerState.nextMicroBreakAt = null;
     } else {
       timerState.nextMicroBreakAt = candidate;
@@ -705,7 +967,14 @@
     }
 
     timerState.running = true;
-    timerState.sessionEndAt = now + timerState.remainingMs;
+    if (isWorkStopwatch()) {
+      timerState.stopwatchAnchorMs = now - timerState.elapsedMs;
+      timerState.sessionEndAt = null;
+    } else {
+      timerState.stopwatchAnchorMs = null;
+      timerState.sessionEndAt = now + timerState.remainingMs;
+    }
+
     if (timerState.mode === 'work' && !timerState.inMicroBreak) {
       scheduleNextMicroBreak(now);
     }
@@ -722,9 +991,16 @@
   function pauseTimer() {
     if (!timerState.running) return;
     const now = Date.now();
-    timerState.remainingMs = Math.max(0, (timerState.sessionEndAt || now) - now);
+    if (isWorkStopwatch()) {
+      if (timerState.stopwatchAnchorMs != null) {
+        timerState.elapsedMs = Math.max(0, now - timerState.stopwatchAnchorMs);
+      }
+      timerState.stopwatchAnchorMs = null;
+    } else {
+      timerState.remainingMs = Math.max(0, (timerState.sessionEndAt || now) - now);
+      timerState.sessionEndAt = null;
+    }
     timerState.running = false;
-    timerState.sessionEndAt = null;
     timerState.nextMicroBreakAt = null;
     if (timerState.inMicroBreak) {
       endMicroBreak(false);
@@ -743,6 +1019,47 @@
     const mins = targetMode === 'work' ? settings.workMinutes : settings.breakMinutes;
     timerState.totalMs = mins * 60 * 1000;
     timerState.remainingMs = timerState.totalMs;
+    timerState.elapsedMs = 0;
+    timerState.stopwatchAnchorMs = null;
+    timerState.sessionStartIso = null;
+    renderTimer();
+  }
+
+  function finishStopwatchSession() {
+    if (!isWorkStopwatch()) return;
+    const now = Date.now();
+    const finalElapsedMs = timerState.running && timerState.stopwatchAnchorMs != null
+      ? Math.max(0, now - timerState.stopwatchAnchorMs)
+      : timerState.elapsedMs;
+    const elapsedSec = Math.floor(finalElapsedMs / 1000);
+    if (elapsedSec < 10) {
+      showToast('專注時間需滿 10 秒才可寫入紀錄');
+      return;
+    }
+
+    pauseTimer();
+    const durationMins = Math.max(1, Math.round(elapsedSec / 60));
+    const startIso = timerState.sessionStartIso || new Date(now - finalElapsedMs).toISOString();
+    const newSession = {
+      id: generateUUID(),
+      startTime: startIso,
+      endTime: new Date(now).toISOString(),
+      durationMinutes: durationMins,
+      isWorkSession: true,
+      device: syncConfig.deviceName || detectDefaultDeviceName()
+    };
+    sessions.push(newSession);
+    saveSessions();
+    renderStats();
+    playEventSound('focusEnd');
+    showToast(`🎉 正計時完成 ${durationMins} 分鐘專注！已記錄`);
+
+    if (syncConfig.enabled && syncConfig.token) {
+      syncWithCloud(true);
+    }
+
+    timerState.elapsedMs = 0;
+    timerState.stopwatchAnchorMs = null;
     timerState.sessionStartIso = null;
     renderTimer();
   }
@@ -821,11 +1138,15 @@
   function onTick() {
     if (!timerState.running) return;
     const now = Date.now();
-    timerState.remainingMs = Math.max(0, (timerState.sessionEndAt || now) - now);
 
-    if (timerState.remainingMs <= 0) {
-      completeCurrentPeriod();
-      return;
+    if (isWorkStopwatch()) {
+      timerState.elapsedMs = Math.max(0, now - (timerState.stopwatchAnchorMs || now));
+    } else {
+      timerState.remainingMs = Math.max(0, (timerState.sessionEndAt || now) - now);
+      if (timerState.remainingMs <= 0) {
+        completeCurrentPeriod();
+        return;
+      }
     }
 
     if (timerState.inMicroBreak && timerState.microBreakEndAt && now >= timerState.microBreakEndAt) {
@@ -861,6 +1182,13 @@
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
 
+  function formatStopwatch(ms) {
+    const totalSec = Math.floor(Math.max(0, ms) / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
   function getTodayCompletedCount() {
     const now = new Date();
     const start5AM = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 5, 0, 0, 0);
@@ -874,14 +1202,25 @@
   }
 
   function renderTimer() {
-    $('time-display').textContent = formatMMSS(timerState.remainingMs);
-    const ratio = timerState.totalMs > 0 ? (1 - timerState.remainingMs / timerState.totalMs) : 0;
+    const stopwatch = isWorkStopwatch();
+    $('time-display').textContent = stopwatch
+      ? formatStopwatch(timerState.elapsedMs)
+      : formatMMSS(timerState.remainingMs);
+
+    let ratio = 0;
+    if (stopwatch) {
+      const elapsedSec = Math.floor(timerState.elapsedMs / 1000);
+      ratio = elapsedSec > 0 ? ((elapsedSec % 3600) / 3600 || 1) : 0;
+    } else {
+      ratio = timerState.totalMs > 0 ? (1 - timerState.remainingMs / timerState.totalMs) : 0;
+    }
     const offset = RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(1, ratio)));
     const ring = $('ring-progress');
     ring.style.strokeDasharray = String(RING_CIRCUMFERENCE);
     ring.style.strokeDashoffset = String(offset);
     ring.classList.toggle('break-mode', timerState.mode === 'break');
     ring.classList.toggle('micro-mode', timerState.inMicroBreak);
+    ring.classList.toggle('stopwatch-mode', stopwatch && !timerState.inMicroBreak);
 
     $('mode-work').classList.toggle('active', timerState.mode === 'work');
     $('mode-break').classList.toggle('active', timerState.mode === 'break');
@@ -895,21 +1234,39 @@
       btn.classList.remove('running');
     }
 
+    const finishBtn = $('btn-finish-stopwatch');
+    if (finishBtn) {
+      finishBtn.style.display = (stopwatch && timerState.elapsedMs >= 10000) ? '' : 'none';
+    }
+
     if (timerState.inMicroBreak && timerState.microBreakEndAt) {
       const leftSec = Math.max(1, Math.ceil((timerState.microBreakEndAt - Date.now()) / 1000));
       $('state-label').textContent = `微休息倒數中：閉眼 ${leftSec} 秒`;
       $('micro-countdown').textContent = String(leftSec);
     } else if (timerState.running) {
-      $('state-label').textContent = timerState.mode === 'work'
-        ? (settings.promptEnabled ? '專注中 · 隨機微休息已啟動' : '專注計時中')
-        : '長休息放鬆中';
+      if (stopwatch) {
+        $('state-label').textContent = settings.promptEnabled
+          ? '正計時專注中 · 隨機微休息已啟動'
+          : '正計時專注中';
+      } else {
+        $('state-label').textContent = timerState.mode === 'work'
+          ? (settings.promptEnabled ? '專注中 · 隨機微休息已啟動' : '專注計時中')
+          : '長休息放鬆中';
+      }
     } else {
-      $('state-label').textContent = timerState.mode === 'work' ? '準備開始專注' : '準備開始長休息';
+      if (stopwatch) {
+        $('state-label').textContent = timerState.elapsedMs >= 10000
+          ? '正計時已暫停 · 可點「✓ 完成記錄」存檔'
+          : '正計時模式 · 準備開始專注';
+      } else {
+        $('state-label').textContent = timerState.mode === 'work' ? '準備開始專注' : '準備開始長休息';
+      }
     }
 
     $('badge-today').textContent = `今日完成：${getTodayCompletedCount()} 次`;
+    const algoTag = settings.promptAlgorithm === 'adaptive' ? '新算法' : '真隨機';
     $('badge-micro').textContent = settings.promptEnabled
-      ? `隨機微休息：${settings.minInterval}–${settings.maxInterval} 分 / ${settings.microBreakSeconds} 秒`
+      ? `微休息(${algoTag})：${settings.minInterval}–${settings.maxInterval} 分 / ${settings.microBreakSeconds} 秒`
       : '隨機微休息：已關閉';
   }
 
@@ -984,16 +1341,20 @@
     return res.json();
   }
 
-  async function resolveGistFileContent(fileObj, token) {
+  async function resolveGistFileContent(fileObj) {
     if (!fileObj) return null;
-    if (!fileObj.truncated && typeof fileObj.content === 'string') {
+    if (!fileObj.truncated && typeof fileObj.content === 'string' && fileObj.content.length > 0) {
       return fileObj.content;
     }
     if (fileObj.raw_url) {
-      const res = await fetch(fileObj.raw_url, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (res.ok) return await res.text();
+      // IMPORTANT: Do NOT send Authorization header to gist.githubusercontent.com!
+      // Sending custom headers triggers a CORS OPTIONS preflight which returns 403 Forbidden;
+      // raw_url already includes the secret capability hash and allows CORS simple GET (*).
+      const res = await fetch(fileObj.raw_url, { cache: 'no-store' });
+      if (!res.ok) {
+        throw new Error(`下載雲端音檔失敗 (HTTP ${res.status})`);
+      }
+      return await res.text();
     }
     return fileObj.content || null;
   }
@@ -1132,23 +1493,45 @@
         (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0)
       );
 
+      // Check which voices already exist locally vs need download
+      const existingRows = await VoiceDB.getAll();
+      const localBlobMap = new Map();
+      for (const r of existingRows) {
+        if (r && r.blob) localBlobMap.set(r.id, r.blob);
+      }
+
+      const missingVoices = candidateVoices.filter((v) => !localBlobMap.has(v.id) && gistFiles[voiceGistFileName(v)]);
+      let downloadedCount = 0;
+
+      // Parallel download in batches of 6 for fast 78+ voice sync!
+      const CONCURRENCY = 6;
+      for (let i = 0; i < missingVoices.length; i += CONCURRENCY) {
+        const batch = missingVoices.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (v) => {
+            const gf = gistFiles[voiceGistFileName(v)];
+            const b64 = await resolveGistFileContent(gf);
+            if (b64) {
+              const blob = base64ToBlob(b64, v.mime);
+              await VoiceDB.put(v.id, blob);
+              localBlobMap.set(v.id, blob);
+            }
+            downloadedCount++;
+            setSyncPill('syncing', `下載語音 ${downloadedCount}/${missingVoices.length}`);
+            $('sync-status-text').textContent = `正在高速下載語音庫 (${downloadedCount}/${missingVoices.length})…`;
+          })
+        );
+      }
+
       const finalVoices = [];
       for (const v of candidateVoices) {
-        let blob = await VoiceDB.get(v.id);
-        if (!blob) {
-          const gf = gistFiles[voiceGistFileName(v)];
-          if (gf) {
-            const b64 = await resolveGistFileContent(gf, token);
-            if (b64) {
-              blob = base64ToBlob(b64, v.mime);
-              await VoiceDB.put(v.id, blob);
-              voiceObjectUrls[v.id] = URL.createObjectURL(blob);
-            }
+        const blob = localBlobMap.get(v.id);
+        if (blob) {
+          if (!voiceObjectUrls[v.id]) {
+            voiceObjectUrls[v.id] = URL.createObjectURL(blob);
           }
-        } else if (!voiceObjectUrls[v.id]) {
-          voiceObjectUrls[v.id] = URL.createObjectURL(blob);
+          finalVoices.push(v);
         }
-        if (blob) finalVoices.push(v);
       }
 
       voiceMeta.voices = finalVoices;
@@ -1698,9 +2081,13 @@
   function hydrateSettingsUI() {
     $('set-work-min').value = settings.workMinutes;
     $('set-break-min').value = settings.breakMinutes;
+    $('set-stopwatch').checked = Boolean(settings.stopwatchMode);
+    const workRow = $('row-work-min');
+    if (workRow) workRow.classList.toggle('dimmed', Boolean(settings.stopwatchMode));
     $('set-prompt-enabled').checked = settings.promptEnabled;
     $('set-min-interval').value = settings.minInterval;
     $('set-max-interval').value = settings.maxInterval;
+    $('set-algorithm').value = settings.promptAlgorithm || 'adaptive';
     $('set-micro-sec').value = settings.microBreakSeconds;
     $('set-blackout').checked = settings.blackoutEnabled;
     $('set-keepalive').checked = settings.keepaliveEnabled;
@@ -1719,6 +2106,7 @@
       setSyncPill('', '本機模式');
     }
     applyTheme();
+    renderModePresets();
   }
 
   function bindEvents() {
@@ -1734,9 +2122,13 @@
       });
     });
 
+    $('quick-mode-select').addEventListener('change', (e) => {
+      if (e.target.value) applyModePreset(e.target.value);
+    });
     $('mode-work').addEventListener('click', () => resetTimer('work'));
     $('mode-break').addEventListener('click', () => resetTimer('break'));
     $('btn-toggle').addEventListener('click', () => (timerState.running ? pauseTimer() : startTimer()));
+    $('btn-finish-stopwatch').addEventListener('click', () => finishStopwatchSession());
     $('btn-reset').addEventListener('click', () => resetTimer(timerState.mode));
     $('btn-skip-micro').addEventListener('click', () => endMicroBreak(false));
     $('btn-test-micro').addEventListener('click', () => {
@@ -1786,17 +2178,28 @@
       settings.workMinutes = Math.max(1, Math.min(240, parseInt(e.target.value, 10) || 90));
       e.target.value = settings.workMinutes;
       saveSettings();
+      markManualParameterEdit();
       if (!timerState.running && timerState.mode === 'work') resetTimer('work');
     });
     $('set-break-min').addEventListener('change', (e) => {
       settings.breakMinutes = Math.max(1, Math.min(120, parseInt(e.target.value, 10) || 20));
       e.target.value = settings.breakMinutes;
       saveSettings();
+      markManualParameterEdit();
       if (!timerState.running && timerState.mode === 'break') resetTimer('break');
+    });
+    $('set-stopwatch').addEventListener('change', (e) => {
+      settings.stopwatchMode = e.target.checked;
+      saveSettings();
+      const workRow = $('row-work-min');
+      if (workRow) workRow.classList.toggle('dimmed', settings.stopwatchMode);
+      markManualParameterEdit();
+      resetTimer('work');
     });
     $('set-prompt-enabled').addEventListener('change', (e) => {
       settings.promptEnabled = e.target.checked;
       saveSettings();
+      markManualParameterEdit();
       renderTimer();
     });
     $('set-min-interval').addEventListener('change', (e) => {
@@ -1806,18 +2209,27 @@
         $('set-max-interval').value = settings.maxInterval;
       }
       saveSettings();
+      markManualParameterEdit();
       renderTimer();
     });
     $('set-max-interval').addEventListener('change', (e) => {
       settings.maxInterval = Math.max(settings.minInterval, Math.min(60, parseInt(e.target.value, 10) || 5));
       e.target.value = settings.maxInterval;
       saveSettings();
+      markManualParameterEdit();
+      renderTimer();
+    });
+    $('set-algorithm').addEventListener('change', (e) => {
+      settings.promptAlgorithm = e.target.value;
+      saveSettings();
+      markManualParameterEdit();
       renderTimer();
     });
     $('set-micro-sec').addEventListener('change', (e) => {
       settings.microBreakSeconds = Math.max(3, Math.min(120, parseInt(e.target.value, 10) || 10));
       e.target.value = settings.microBreakSeconds;
       saveSettings();
+      markManualParameterEdit();
       renderTimer();
     });
     $('set-blackout').addEventListener('change', (e) => {

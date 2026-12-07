@@ -29,6 +29,11 @@
     <!-- PAGE 1: TIMER -->
     <main id="page-timer" class="page active">
       <section class="timer-card">
+        <div class="preset-bar">
+          <span class="preset-icon">🎯</span>
+          <select id="quick-mode-select" class="preset-select" aria-label="切換專注模式"></select>
+        </div>
+
         <div class="mode-switch">
           <button id="mode-work" class="mode-btn active" type="button">專注模式</button>
           <button id="mode-break" class="mode-btn" type="button">長休息</button>
@@ -55,6 +60,7 @@
         <div class="controls">
           <button id="btn-reset" class="btn btn-secondary" type="button" title="重設">↺ 重設</button>
           <button id="btn-toggle" class="btn btn-primary" type="button">▶ 開始專注</button>
+          <button id="btn-finish-stopwatch" class="btn btn-success" type="button" style="display:none;" title="完成正計時並記錄到統計">✓ 完成記錄</button>
           <button id="btn-test-micro" class="btn btn-secondary" type="button" title="立即試跑一次 10 秒微休息">🔔 試響</button>
         </div>
       </section>
@@ -124,9 +130,14 @@
 
     <!-- PAGE 3: SETTINGS -->
     <main id="page-settings" class="page">
+      <div class="section-title">模式選擇</div>
+      <div class="card" id="mode-presets-card">
+        <!-- Rendered dynamically by app.js -->
+      </div>
+
       <div class="section-title">計時與隨機微休息</div>
       <div class="card">
-        <div class="setting-row">
+        <div class="setting-row" id="row-work-min">
           <div class="setting-info">
             <div class="setting-label">專注時長（分鐘）</div>
             <div class="setting-desc">建議 90 分鐘或依習慣調整</div>
@@ -139,6 +150,16 @@
             <div class="setting-desc">完成專注後自動進入</div>
           </div>
           <input id="set-break-min" type="number" min="1" max="120" value="20" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">正計時模式</div>
+            <div class="setting-desc">從 00:00 往上累計，隨時點「✓ 完成記錄」寫入統計</div>
+          </div>
+          <label class="switch">
+            <input id="set-stopwatch" type="checkbox" />
+            <span class="slider"></span>
+          </label>
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -160,6 +181,16 @@
             <span>~</span>
             <input id="set-max-interval" type="number" min="1" max="60" value="5" style="width:58px;" />
           </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">隨機算法</div>
+            <div class="setting-desc">新專注算法：前段密集進心流・中段減少打斷・後段加密抗疲勞</div>
+          </div>
+          <select id="set-algorithm">
+            <option value="adaptive">新專注算法</option>
+            <option value="classic">真隨機算法</option>
+          </select>
         </div>
         <div class="setting-row">
           <div class="setting-info">
