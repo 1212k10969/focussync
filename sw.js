@@ -1,4 +1,4 @@
-const CACHE_NAME = 'focussync-pwa-v6';
+const CACHE_NAME = 'focussync-pwa-v7';
 const ASSETS = [
   './',
   './index.html',

@@ -20,10 +20,11 @@
   const RANDOM_CUSTOM_VALUE = 'random:custom';
 
   const VOICE_CATEGORIES = [
-    { id: 'start', label: '⚡ 開始專注', short: '⚡開始' },
-    { id: 'micro', label: '🌿 小休息', short: '🌿小休' },
-    { id: 'long',  label: '☕ 大休息', short: '☕大休' },
-    { id: 'other', label: '📁 其他', short: '📁其他' }
+    { id: 'start',     label: '⚡ 開始專注', short: '⚡開始' },
+    { id: 'micro',     label: '🌿 小休息',   short: '🌿小休' },
+    { id: 'micro_end', label: '🔔 小休結束', short: '🔔休完' },
+    { id: 'long',      label: '☕ 大休息',   short: '☕大休' },
+    { id: 'other',     label: '📁 其他',     short: '📁其他' }
   ];
 
   const BUILTIN_SOUNDS = [
