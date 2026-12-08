@@ -302,6 +302,7 @@
     minInterval: 3,
     maxInterval: 5,
     promptAlgorithm: 'adaptive', // 'adaptive' (新專注算法) | 'classic' (真隨機算法)
+    voiceSortOrder: 'name_asc',  // 'name_asc' | 'name_desc' | 'newest' | 'oldest'
     microBreakSeconds: 10,
     blackoutEnabled: true,
     keepaliveEnabled: true,
@@ -438,17 +439,113 @@
     renderSoundSettings();
   }
 
+  function normalizedVoiceKey(name) {
+    return String(name || '').trim().toLowerCase();
+  }
+
+  function sortVoiceList(list, order) {
+    const arr = [...(list || [])];
+    const cmpName = (a, b) =>
+      String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant', { numeric: true, sensitivity: 'base' });
+    if (order === 'name_desc') {
+      return arr.sort((a, b) => cmpName(b, a));
+    }
+    if (order === 'newest') {
+      return arr.sort((a, b) => {
+        const ta = a.createdAt || '', tb = b.createdAt || '';
+        return ta !== tb ? (tb > ta ? 1 : -1) : cmpName(a, b);
+      });
+    }
+    if (order === 'oldest') {
+      return arr.sort((a, b) => {
+        const ta = a.createdAt || '', tb = b.createdAt || '';
+        return ta !== tb ? (ta > tb ? 1 : -1) : cmpName(a, b);
+      });
+    }
+    return arr.sort(cmpName);
+  }
+
+  function getDuplicateVoiceCount() {
+    const seen = new Set();
+    let dupes = 0;
+    for (const v of voiceMeta.voices || []) {
+      const k = normalizedVoiceKey(v.name);
+      if (seen.has(k)) dupes++;
+      else seen.add(k);
+    }
+    return dupes;
+  }
+
+  async function removeDuplicateVoices() {
+    const seen = new Map();
+    const kept = [];
+    const removedIds = [];
+    let selChanged = false;
+
+    for (const v of voiceMeta.voices || []) {
+      const k = normalizedVoiceKey(v.name);
+      if (!seen.has(k)) {
+        seen.set(k, v);
+        kept.push(v);
+      } else {
+        const keptItem = seen.get(k);
+        removedIds.push(v.id);
+        if (voiceObjectUrls[v.id]) {
+          URL.revokeObjectURL(voiceObjectUrls[v.id]);
+          delete voiceObjectUrls[v.id];
+        }
+        await VoiceDB.delete(v.id).catch(() => {});
+        if (!voiceMeta.deletedIds.includes(v.id)) voiceMeta.deletedIds.push(v.id);
+
+        const oldVal = `voice:${v.id}`;
+        const newVal = `voice:${keptItem.id}`;
+        for (const ev of SOUND_EVENTS) {
+          if (settings.sounds[ev.key] === oldVal) {
+            settings.sounds[ev.key] = newVal;
+            selChanged = true;
+          }
+          if (Array.isArray(settings.customPools[ev.key])) {
+            const before = settings.customPools[ev.key].length;
+            settings.customPools[ev.key] = settings.customPools[ev.key].filter((vid) => vid !== v.id);
+            if (settings.customPools[ev.key].length !== before) selChanged = true;
+          }
+        }
+      }
+    }
+
+    if (removedIds.length === 0) return;
+    voiceMeta.voices = kept;
+    saveVoiceMeta();
+    if (selChanged) {
+      settings.selectionsUpdatedAt = new Date().toISOString();
+      saveSettings();
+    }
+    renderSoundSettings();
+    showToast(`🧹 已清理 ${removedIds.length} 條重複語音`);
+    if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
+  }
+
   async function importVoiceFilesFromInput(fileList, category) {
-    const files = Array.from(fileList || []);
+    const files = Array.from(fileList || []).sort((a, b) =>
+      String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant', { numeric: true, sensitivity: 'base' })
+    );
     if (!files.length) return;
     let addedCount = 0;
+    let skippedCount = 0;
     let firstId = null;
     const cat = category && category !== 'all' ? category : 'other';
+    const existingKeys = new Set((voiceMeta.voices || []).map((v) => normalizedVoiceKey(v.name)));
 
     for (const file of files) {
+      const name = file.name.replace(/\.[^.]+$/, '') || '自訂語音';
+      const normKey = normalizedVoiceKey(name);
+      if (existingKeys.has(normKey)) {
+        skippedCount++;
+        continue;
+      }
+
       const id = 'v_' + generateUUID().replace(/-/g, '').slice(0, 10);
       const { ext, mime } = guessExtAndMime(file);
-      const name = file.name.replace(/\.[^.]+$/, '') || '自訂語音';
 
       await VoiceDB.put(id, file);
       voiceObjectUrls[id] = URL.createObjectURL(file);
@@ -462,6 +559,7 @@
         createdAt: new Date().toISOString(),
         category: cat
       });
+      existingKeys.add(normKey);
       voiceMeta.deletedIds = (voiceMeta.deletedIds || []).filter((d) => d !== id);
       if (!firstId) firstId = id;
       addedCount++;
@@ -472,14 +570,17 @@
       renderSoundSettings();
       if (firstId) playVoiceById(firstId);
       const oversized = files.some((f) => f.size > MAX_VOICE_SYNC_BYTES);
+      const skipNote = skippedCount > 0 ? `（自動略過 ${skippedCount} 條重複）` : '';
       showToast(
         oversized
-          ? `🎵 已加入 ${addedCount} 條語音（超過 700KB 僅存本機）`
-          : `🎵 已批量加入 ${addedCount} 條語音到「${getCategoryInfo(cat).label}」`
+          ? `🎵 已加入 ${addedCount} 條語音${skipNote}（超過 700KB 僅存本機）`
+          : `🎵 已加入 ${addedCount} 條語音到「${getCategoryInfo(cat).label}」${skipNote}`
       );
       if (syncConfig.enabled && syncConfig.token) {
         syncWithCloud(true);
       }
+    } else if (skippedCount > 0) {
+      showToast(`ℹ️ 所選 ${skippedCount} 條語音均已存在，未重複加入`);
     }
   }
 
@@ -1860,10 +1961,12 @@
     const card = $('sound-settings-card');
     card.innerHTML = '';
 
-    const allVoices = voiceMeta.voices || [];
+    const sortOrder = settings.voiceSortOrder || 'name_asc';
+    const allVoices = sortVoiceList(voiceMeta.voices || [], sortOrder);
     const filteredVoices = selectedLibCategory === 'all'
       ? allVoices
       : allVoices.filter((v) => (v.category || 'other') === selectedLibCategory);
+    const dupCount = getDuplicateVoiceCount();
 
     // 1. Personal Voice Library Manager with Category Filter Pills
     const libBlock = document.createElement('div');
@@ -1908,6 +2011,15 @@
           `;
         }).join('')}</div>`;
 
+    const sortOptsHtml = [
+      { id: 'name_asc', label: '排序：名稱 A→Z' },
+      { id: 'name_desc', label: '排序：名稱 Z→A' },
+      { id: 'newest', label: '排序：最新加入' },
+      { id: 'oldest', label: '排序：最早加入' }
+    ]
+      .map((o) => `<option value="${o.id}" ${sortOrder === o.id ? 'selected' : ''}>${o.label}</option>`)
+      .join('');
+
     libBlock.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
         <div class="setting-label">🎙 我的語音庫（${allVoices.length}）</div>
@@ -1915,9 +2027,23 @@
         <input id="lib-file-input" class="hidden-file" type="file" multiple accept="audio/*,.mp3,.wav,.m4a,.aiff,.ogg" />
       </div>
       <div class="cat-pills">${pillsHtml}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;">
+        <select id="sel-lib-sort" style="padding:5px 8px;font-size:12px;">${sortOptsHtml}</select>
+        ${dupCount > 0 ? `<button id="btn-lib-dedup" class="btn btn-secondary btn-sm" type="button" style="color:var(--amber);padding:5px 9px;font-size:12px;">✨ 一鍵去重(${dupCount})</button>` : ''}
+      </div>
       ${voiceRowsHtml}
     `;
     card.appendChild(libBlock);
+
+    libBlock.querySelector('#sel-lib-sort').addEventListener('change', (e) => {
+      settings.voiceSortOrder = e.target.value;
+      saveSettings();
+      renderSoundSettings();
+    });
+    const dedupBtn = libBlock.querySelector('#btn-lib-dedup');
+    if (dedupBtn) {
+      dedupBtn.addEventListener('click', () => removeDuplicateVoices());
+    }
 
     libBlock.querySelector('#btn-lib-add').addEventListener('click', () => {
       libBlock.querySelector('#lib-file-input').click();
