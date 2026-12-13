@@ -1,7 +1,7 @@
 {
   "name": "FocusSync 隨機提示音專注",
   "short_name": "FocusSync",
-  "description": "神經科學隨機微休息提示音專注時鐘，支援 Mac / iPhone / iPad 雲端同步與自訂音效",
+  "description": "分開記錄專注和休息時間，支援 Mac、iPhone 與 iPad 同步紀錄和自訂提示音。",
   "start_url": "./index.html",
   "display": "standalone",
   "background_color": "#0b0d12",

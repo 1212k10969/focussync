@@ -2,22 +2,24 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="FocusSync" />
   <meta name="theme-color" content="#0b0d12" />
   <title>FocusSync · 隨機提示音專注</title>
   <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon-192.png" />
   <link rel="apple-touch-icon" href="./icon-512.png" />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./voice.css" />
 </head>
 <body class="theme-auto">
   <div class="app-shell">
     <!-- Top Header -->
     <header class="top-bar">
       <div class="brand">
-        <span class="brand-dot"></span>
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12" fill="none" stroke="currentColor" stroke-width="4" stroke-dasharray="59 18" stroke-linecap="round" transform="rotate(-90 16 16)"/><circle cx="16" cy="16" r="5" fill="currentColor"/></svg>
         <h1>FocusSync</h1>
       </div>
       <button id="top-sync-btn" class="sync-pill" type="button" title="點擊同步雲端紀錄">
@@ -29,104 +31,125 @@
     <!-- PAGE 1: TIMER -->
     <main id="page-timer" class="page active">
       <section class="timer-card">
-        <div class="preset-bar">
-          <span class="preset-icon">🎯</span>
+        <div class="timer-toolbar">
           <select id="quick-mode-select" class="preset-select" aria-label="切換專注模式"></select>
+          <button type="button" class="link-btn" id="open-voices">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></svg>
+            提示音
+          </button>
         </div>
-
-        <div class="mode-switch">
-          <button id="mode-work" class="mode-btn active" type="button">專注模式</button>
-          <button id="mode-break" class="mode-btn" type="button">長休息</button>
+        <input type="text" id="purpose" maxlength="120" placeholder="這次想專心做什麼？" aria-label="目的（選填）" />
+        <div class="mode-switch" aria-label="計時類型">
+          <button id="mode-work" class="mode-btn active" type="button">倒數</button>
+          <button id="mode-up" class="mode-btn" type="button">正計時</button>
+          <button id="mode-break" class="mode-btn" type="button">休息</button>
         </div>
-
         <div class="ring-wrap">
-          <svg class="ring-svg" viewBox="0 0 220 220">
+          <svg class="ring-svg" viewBox="0 0 220 220" aria-hidden="true">
             <circle class="ring-bg" cx="110" cy="110" r="98"></circle>
-            <circle id="ring-progress" class="ring-progress" cx="110" cy="110" r="98"
-              stroke-dasharray="615.75" stroke-dashoffset="0"></circle>
+            <circle id="ring-progress" class="ring-progress" cx="110" cy="110" r="98"></circle>
+            <circle class="ring-ticks" cx="110" cy="110" r="86" stroke-dasharray="1 8.006"/>
           </svg>
           <div class="ring-center">
-            <div id="time-display" class="time-display">90:00</div>
-            <div id="state-label" class="state-label">準備開始專注</div>
+            <div id="state-label" class="state-label">準備專注</div>
+            <div id="time-display" role="timer" class="time-display">1:30:00</div>
+            <button type="button" id="time-range" class="link-btn"></button>
           </div>
         </div>
-
-        <div class="status-badges">
-          <span id="badge-today" class="badge highlight">今日完成：0 次</span>
-          <span id="badge-micro" class="badge">隨機微休息：3–5 分</span>
-          <span id="badge-keepalive" class="badge">鎖屏保活：待命</span>
+        <div class="duration-row" id="duration-row">
+          <button type="button" id="time-minus" aria-label="減少五分鐘">−5 分</button>
+          <button type="button" id="edit-duration">自訂時間</button>
+          <button type="button" id="time-plus" aria-label="增加五分鐘">＋5 分</button>
         </div>
-
         <div class="controls">
-          <button id="btn-reset" class="btn btn-secondary" type="button" title="重設">↺ 重設</button>
-          <button id="btn-toggle" class="btn btn-primary" type="button">▶ 開始專注</button>
-          <button id="btn-finish-stopwatch" class="btn btn-success" type="button" style="display:none;" title="完成正計時並記錄到統計">✓ 完成記錄</button>
-          <button id="btn-test-micro" class="btn btn-secondary" type="button" title="立即試跑一次 10 秒微休息">🔔 試響</button>
+          <button id="btn-toggle" class="btn btn-primary" type="button">開始專注</button>
+          <button id="btn-rest" class="btn btn-secondary" type="button">中途休息</button>
+          <button id="btn-finish" class="btn btn-secondary" type="button">結束並儲存</button>
+        </div>
+        <div class="timer-note" id="timer-note"></div>
+        <div class="meta-line">
+          <button class="link-btn" type="button" id="btn-test-micro">試聽提醒</button>
+          <span id="badge-micro"></span>
+          <button class="link-btn" type="button" id="btn-reset">重設</button>
         </div>
       </section>
 
-      <div class="quick-tip">
-        <strong>iPhone / iPad 鎖屏提示音說明：</strong><br />
-        開始專注後會自動啟動背景保活音軌，讓 iOS 鎖屏後仍會準時響起隨機微休息提示音。請確認手機側邊<strong>靜音開關未開啟</strong>（或已戴上耳機），並避免同時播放其他音樂 App 搶走音訊焦點。
-      </div>
+      <button class="today-summary" type="button" id="show-today">
+        <span>今天</span>
+        <span><i class="work-dot"></i>專注 <b id="today-work"></b></span>
+        <span><i class="rest-dot"></i>休息 <b id="today-rest"></b></span>
+        <span aria-hidden="true">›</span>
+      </button>
+      <div class="keepalive-info"><span id="badge-keepalive">背景音軌待命</span> · 鎖定螢幕後，提示音可能延遲或停止。</div>
     </main>
 
-    <!-- PAGE 2: STATISTICS -->
     <main id="page-stats" class="page">
       <div class="card">
         <div class="stats-toolbar">
           <div class="segment" id="period-segment">
-            <button class="seg-btn active" data-period="day" type="button">天</button>
-            <button class="seg-btn" data-period="week" type="button">周</button>
+            <button class="seg-btn active" data-period="day" type="button">日</button>
+            <button class="seg-btn" data-period="week" type="button">週</button>
             <button class="seg-btn" data-period="month" type="button">月</button>
             <button class="seg-btn" data-period="year" type="button">年</button>
           </div>
           <select id="stats-unit" class="unit-select" aria-label="統計單位">
-            <option value="time">時間</option>
-            <option value="count">數量</option>
+            <option value="time">時間</option><option value="count">次數</option>
           </select>
         </div>
-
         <div class="date-nav">
           <button id="stats-prev" type="button" aria-label="上一個區間">‹</button>
-          <div class="date-title">
-            <strong id="stats-date-label">2026年12月7日</strong> - <span id="stats-total-label">0 分鐘</span>
-          </div>
+          <label class="date-title"><strong id="stats-date-label"></strong><input id="pick-date" type="date" aria-label="跳至日期"></label>
           <button id="stats-next" type="button" aria-label="下一個區間">›</button>
         </div>
-
+        <div id="week-days"></div>
+        <div class="period-summary">
+          <div><i class="work-dot"></i>專注<strong id="period-work"></strong></div>
+          <div><i class="rest-dot"></i>休息<strong id="period-rest"></strong></div>
+        </div>
+        <div id="period-ratio" class="setting-desc"></div>
         <div id="chart-box" class="chart-box"></div>
+        <div id="chart-caption" class="setting-desc"></div>
       </div>
-
-      <div class="summary-grid">
-        <div class="stat-card blue">
-          <div><span id="sum-sessions" class="stat-val">0</span><span class="stat-unit">次會話</span></div>
-          <div class="stat-name">總專注次數</div>
-        </div>
-        <div class="stat-card green">
-          <div><span id="sum-minutes" class="stat-val">0分鐘</span></div>
-          <div class="stat-name">總專注時長</div>
-        </div>
-        <div class="stat-card amber">
-          <div><span id="sum-avg" class="stat-val">0</span><span class="stat-unit">分鐘</span></div>
-          <div class="stat-name">平均時長</div>
-        </div>
-        <div class="stat-card red">
-          <div><span id="sum-streak" class="stat-val">0</span><span class="stat-unit">天紀錄</span></div>
-          <div class="stat-name">連續天數</div>
-        </div>
-      </div>
-
       <div class="card">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-          <strong style="font-size:14px;">最近跨裝置專注紀錄</strong>
-          <button id="btn-stats-sync" class="btn btn-secondary btn-sm" type="button">↻ 同步合併</button>
+        <div class="stats-toolbar">
+          <strong>時段紀錄</strong>
+          <button id="stats-today" class="link-btn" type="button">今天</button>
+          <button id="btn-add" class="btn btn-primary btn-sm" type="button">＋ 補登</button>
         </div>
-        <div id="session-list" class="session-list">
-          <div style="font-size:13px;color:var(--text-secondary);text-align:center;padding:12px 0;">尚無專注紀錄</div>
-        </div>
+        <div id="session-list" class="session-list"></div>
+      </div>
+      <div class="card">
+        <div class="stats-toolbar"><strong>全部紀錄</strong>
+          <button id="btn-stats-sync" class="btn btn-secondary btn-sm" type="button">同步紀錄</button></div>
+        <div id="lifetime" class="setting-desc"></div>
       </div>
     </main>
+
+    <dialog id="duration-dialog">
+      <form id="duration-form">
+        <h2 id="duration-title">設定時間</h2>
+        <div class="choices" id="duration-presets"></div>
+        <label class="field">自訂分鐘<input type="number" id="duration" min="1" max="1440" inputmode="numeric" required></label>
+        <p id="duration-help"></p>
+        <div class="row-actions"><button type="button" class="btn btn-secondary" id="cancel-duration">取消</button>
+          <button class="btn btn-primary" type="submit" id="save-duration">確定</button></div>
+      </form>
+    </dialog>
+    <dialog id="entry-dialog">
+      <form id="entry-form">
+        <h2>補登時間</h2>
+        <div class="choices"><label><input type="radio" name="type" value="work" checked> 專注</label>
+          <label><input type="radio" name="type" value="rest"> 休息</label></div>
+        <label class="field">目的<input type="text" id="entry-name" maxlength="120" placeholder="選填"></label>
+        <label class="field">開始<input type="datetime-local" id="entry-start" required></label>
+        <label class="field">結束<input type="datetime-local" id="entry-end" required></label>
+        <div class="choices"><button type="button" id="entry-minus">−10 分</button>
+          <output id="entry-span"></output><button type="button" id="entry-plus">＋10 分</button></div>
+        <p id="entry-error" role="alert"></p>
+        <div class="row-actions"><button type="button" class="btn btn-secondary" id="cancel-entry">取消</button>
+          <button class="btn btn-primary" type="submit">儲存</button></div>
+      </form>
+    </dialog>
 
     <!-- PAGE 3: SETTINGS -->
     <main id="page-settings" class="page">
@@ -142,19 +165,24 @@
             <div class="setting-label">專注時長（分鐘）</div>
             <div class="setting-desc">建議 90 分鐘或依習慣調整</div>
           </div>
-          <input id="set-work-min" type="number" min="1" max="240" value="90" />
+          <input id="set-work-min" type="number" min="1" max="1440" value="90" />
         </div>
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label">長休息時長（分鐘）</div>
-            <div class="setting-desc">完成專注後自動進入</div>
+            <div class="setting-desc">中途休息也可自行指定時間</div>
           </div>
-          <input id="set-break-min" type="number" min="1" max="120" value="20" />
+          <input id="set-break-min" type="number" min="1" max="1440" value="20" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info"><div class="setting-label">倒數完成後自動開始休息</div>
+            <div class="setting-desc">休息結束後停在待命畫面</div></div>
+          <label class="switch"><input id="set-auto-rest" type="checkbox" checked><span class="slider"></span></label>
         </div>
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label">正計時模式</div>
-            <div class="setting-desc">從 00:00 往上累計，隨時點「✓ 完成記錄」寫入統計</div>
+            <div class="setting-desc">從 00:00 往上累計，隨時點「結束並儲存」寫入統計</div>
           </div>
           <label class="switch">
             <input id="set-stopwatch" type="checkbox" />
@@ -195,7 +223,7 @@
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label">微休息閉眼時長（秒）</div>
-            <div class="setting-desc">神經重放黃金時間建議 10 秒</div>
+            <div class="setting-desc">微休息計入專注，另選「中途休息」會獨立記錄</div>
           </div>
           <input id="set-micro-sec" type="number" min="3" max="120" value="10" />
         </div>
@@ -216,7 +244,7 @@
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label">啟用鎖屏保活音軌</div>
-            <div class="setting-desc">讓 iPhone / iPad 鎖屏後仍準時響起隨機提示音</div>
+            <div class="setting-desc">背景音訊可能被系統中止。要準時提醒，建議留在前景。</div>
           </div>
           <label class="switch">
             <input id="set-keepalive" type="checkbox" checked />
@@ -251,12 +279,12 @@
         <!-- Rendered dynamically by app.js -->
       </div>
 
-      <div class="section-title">雲端同步（與 Mac FocusSync 共用）</div>
+      <div class="section-title" id="sync-heading">雲端同步（與 Mac FocusSync 共用）</div>
       <div class="card">
         <div class="setting-row">
           <div class="setting-info">
-            <div class="setting-label">啟用 GitHub 私密 Gist 同步</div>
-            <div class="setting-desc">免費永久保存，電腦、iPhone、iPad 自動合併統計</div>
+            <div class="setting-label">啟用 GitHub 非公開 Gist 同步</div>
+            <div class="setting-desc">紀錄和語音會上傳至 GitHub。知道 Gist 網址的人可以讀取。配置碼含 Token，請勿分享。</div>
           </div>
           <label class="switch">
             <input id="set-sync-enabled" type="checkbox" />
@@ -282,7 +310,7 @@
         <div class="row-actions">
           <button id="btn-sync-now" class="btn btn-primary btn-sm" type="button">↻ 立即同步測試</button>
           <button id="btn-import-code" class="btn btn-secondary btn-sm" type="button">📋 貼上 Mac 配置碼</button>
-          <button id="btn-add-demo" class="btn btn-secondary btn-sm" type="button">＋ 寫入1分測試紀錄</button>
+
         </div>
         <div class="row-actions">
           <button id="btn-export-json" class="btn btn-secondary btn-sm" type="button">⬇ 匯出備份 JSON</button>
@@ -305,21 +333,22 @@
           </select>
         </div>
       </div>
+      <footer class="setting-desc" style="text-align:center">FocusSync 網頁版 1.5.0</footer>
     </main>
   </div>
 
   <!-- Bottom Tab Navigation -->
   <nav class="tab-bar" aria-label="主導覽">
     <button class="tab-btn active" data-tab="timer" type="button">
-      <span class="ico">⏱</span>
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
       <span>專注</span>
     </button>
     <button class="tab-btn" data-tab="stats" type="button">
-      <span class="ico">📊</span>
+      <svg viewBox="0 0 24 24"><path d="M5 20v-6m7 6V4m7 16V9"/></svg>
       <span>統計</span>
     </button>
     <button class="tab-btn" data-tab="settings" type="button">
-      <span class="ico">⚙️</span>
+      <svg viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h9m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
       <span>設定</span>
     </button>
   </nav>
@@ -328,17 +357,20 @@
   <div id="micro-overlay" class="micro-overlay">
     <div id="micro-countdown" class="micro-circle">10</div>
     <div class="micro-title">閉上眼睛，微休息一下</div>
-    <div class="micro-sub">大腦正在進行神經重放，聽到下一次提示音再回來專注</div>
+    <div class="micro-sub">聽到下一次提示音，再回來專注</div>
     <button id="btn-skip-micro" class="btn btn-secondary" type="button">提前結束微休息</button>
   </div>
 
   <!-- Toast Notification -->
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status"></div>
 
   <!-- Real HTML Audio Elements for reliable iOS Lock-Screen Playback -->
   <audio id="keepalive-audio" loop playsinline preload="auto"></audio>
   <audio id="chime-audio" playsinline preload="auto"></audio>
 
+  <script src="./core.js"></script>
+  <script src="./sync.js"></script>
+  <script src="./voice.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

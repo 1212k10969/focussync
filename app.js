@@ -3,16 +3,13 @@
   'use strict';
 
   // ==============================
-  // Constants & Built-in Sounds (100% Parity with Mac FocusSync)
+  // Wire values shared with Mac FocusSync
   // ==============================
   const STORAGE_SETTINGS = 'focussync.settings.v1';
   const STORAGE_SESSIONS = 'focussync.sessions.v1';
   const STORAGE_SYNC = 'focussync.sync.v1';
   const STORAGE_VOICE_META = 'focussync.voices.v1';
 
-  const SESSIONS_FILENAME = 'focus_sessions.json';
-  const VOICE_INDEX_FILENAME = 'sound_library_index.json';
-  const GIST_DESCRIPTION = 'FocusSync Cloud Data';
   const MAX_VOICE_SYNC_BYTES = 700 * 1024;
   const RING_CIRCUMFERENCE = 2 * Math.PI * 98; // r=98 -> 615.752
 
@@ -47,9 +44,9 @@
   const SOUND_EVENTS = [
     { key: 'focusStart', title: '專注開始', desc: '按下開始專注時播放', defaultSound: 'Ding' },
     { key: 'microBreakStart', title: '微休息開始', desc: '隨機響起提醒閉眼', defaultSound: 'Ding' },
-    { key: 'microBreakEnd', title: '微休息結束', desc: '10 秒後提醒回到專注', defaultSound: 'Ba' },
-    { key: 'focusEnd', title: '專注結束', desc: '完成整個專注週期', defaultSound: 'BellRing' },
-    { key: 'breakEnd', title: '長休息結束', desc: '準備開始下一輪', defaultSound: 'Piano' }
+    { key: 'microBreakEnd', title: '微休息結束', desc: '微休息結束後提醒回到專注', defaultSound: 'Ba' },
+    { key: 'focusEnd', title: '專注結束', desc: '結束專注時播放', defaultSound: 'BellRing' },
+    { key: 'breakEnd', title: '休息結束', desc: '準備開始下一輪', defaultSound: 'Piano' }
   ];
 
   const BUILTIN_MODES = [
@@ -133,7 +130,7 @@
         const tx = db.transaction('voices', 'readwrite');
         tx.objectStore('voices').put({ id, blob, savedAt: Date.now() });
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
+        tx.onerror = tx.onabort = () => reject(tx.error || Error('本機語音庫儲存中斷'));
       });
     },
     async get(id) {
@@ -143,6 +140,22 @@
         const req = tx.objectStore('voices').get(id);
         req.onsuccess = () => resolve(req.result ? req.result.blob : null);
         req.onerror = () => reject(req.error);
+      });
+    },
+    async getMany(ids) {
+      if (!ids.length) return [];
+      const db = await this.open();
+      // All lookups share a single read-only transaction, including on mobile Safari.
+      return new Promise((resolve,reject)=>{
+        const tx = db.transaction('voices','readonly');
+        const store = tx.objectStore('voices');
+        const rows = [];
+        for (const id of ids) {
+          const req = store.get(id);
+          req.onsuccess = () => { if (req.result) rows.push(req.result); };
+        }
+        tx.oncomplete = () => resolve(rows);
+        tx.onabort = () => reject(tx.error || Error('本機語音庫讀取中斷'));
       });
     },
     async getAll() {
@@ -160,7 +173,7 @@
         const tx = db.transaction('voices', 'readwrite');
         tx.objectStore('voices').delete(id);
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
+        tx.onerror = tx.onabort = () => reject(tx.error || Error('本機語音庫儲存中斷'));
       });
     }
   };
@@ -293,6 +306,8 @@
   // State
   // ==============================
   const defaultSettings = {
+    autoRest: true,
+    voiceVolume: 1,
     workMinutes: 90,
     breakMinutes: 20,
     stopwatchMode: false,
@@ -345,36 +360,16 @@
   let sessions = loadJSON(STORAGE_SESSIONS, []);
   let voiceMeta = loadJSON(STORAGE_VOICE_META, defaultVoiceMeta);
 
-  // Runtime caches & UI state
-  const voiceObjectUrls = {};
-  const lastRandomVoiceIdBySlot = {};
-  const expandedCustomPoolSlots = new Set();
-  let selectedLibCategory = 'all';
 
-  let keepaliveObjectUrl = null;
-  let keepaliveCurrentMode = null;
-  let wakeLockSentinel = null;
-
-  const timerState = {
-    mode: 'work',
-    running: false,
-    remainingMs: settings.workMinutes * 60 * 1000,
-    totalMs: settings.workMinutes * 60 * 1000,
-    elapsedMs: 0,
-    stopwatchAnchorMs: null,
-    sessionStartIso: null,
-    sessionEndAt: null,
-    inMicroBreak: false,
-    nextMicroBreakAt: null,
-    microBreakEndAt: null,
-    tickHandle: null
-  };
-
-  const statsState = {
-    period: 'day',
-    unit: 'time',
-    currentDate: new Date()
-  };
+  const C = window.FocusCore;
+  const STORAGE_CLOCK = 'focussync.clock.v2';
+  const voiceObjectUrls = Object.create(null);
+  const statsState = {period:'day',unit:'time',currentDate:new Date()};
+  let timerState = loadJSON(STORAGE_CLOCK,C.blank());
+  let keepaliveObjectUrl = null, keepaliveCurrentMode = null, wakeLockSentinel = null;
+  let tickHandle, previewEnd = 0, syncTimer, syncing = false, queued = false;
+  let dirtySelection = false, syncingLast = 0, visibleRows = 25;
+  const mergeSessions = C.mergeSessions;
 
   const $ = (id) => document.getElementById(id);
   const keepaliveAudio = $('keepalive-audio');
@@ -391,20 +386,31 @@
     }
   }
 
+
+  function markSoundSlotUpdated(key) {
+    settings.slotUpdatedAt ||= {};
+    for (const ev of SOUND_EVENTS) settings.slotUpdatedAt[ev.key] ||= settings.selectionsUpdatedAt;
+    const stamp = new Date(Math.max(Date.now(),(Date.parse(settings.slotUpdatedAt[key]) || 0)+1)).toISOString();
+    settings.slotUpdatedAt[key] = stamp;
+    settings.selectionsUpdatedAt = Object.values(settings.slotUpdatedAt)
+      .reduce((a,b)=>Date.parse(b)>Date.parse(a)?b:a,stamp);
+    dirtySelection = true;
+  }
   function saveSettings() {
     localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(settings));
+    if (dirtySelection) { dirtySelection = false; enqueueSync(); }
   }
-
-  function saveSyncConfig() {
-    localStorage.setItem(STORAGE_SYNC, JSON.stringify(syncConfig));
+  function saveSyncConfig() { localStorage.setItem(STORAGE_SYNC,JSON.stringify(syncConfig)); }
+  function saveSessions(list,queue = true) {
+    const disk = JSON.parse(localStorage.getItem(STORAGE_SESSIONS) || '[]');
+    const merged = C.mergeSessions(list,disk);
+    localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(merged));
+    sessions = merged;
+    if (queue) enqueueSync();
   }
-
-  function saveSessions() {
-    localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(sessions));
-  }
-
-  function saveVoiceMeta() {
-    localStorage.setItem(STORAGE_VOICE_META, JSON.stringify(voiceMeta));
+  function saveVoiceMeta(queue = true) {
+    localStorage.setItem(STORAGE_VOICE_META,JSON.stringify(voiceMeta));
+    if (queue) enqueueSync();
   }
 
   let toastTimer = null;
@@ -416,328 +422,12 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
   }
 
-  // ==============================
-  // Voice Library & No-Repeat Random Audio Engine
-  // ==============================
-  async function initVoiceLibrary() {
-    try {
-      const rows = await VoiceDB.getAll();
-      const blobIds = new Set();
-      for (const row of rows) {
-        if (row.blob) {
-          voiceObjectUrls[row.id] = URL.createObjectURL(row.blob);
-          blobIds.add(row.id);
-        }
-      }
-      voiceMeta.voices = (voiceMeta.voices || [])
-        .filter((v) => blobIds.has(v.id))
-        .map((v) => Object.assign({ category: 'other' }, v));
-      saveVoiceMeta();
-    } catch (e) {
-      console.warn('VoiceDB init error:', e);
-    }
-    renderSoundSettings();
-  }
 
-  function normalizedVoiceKey(name) {
-    return String(name || '').trim().toLowerCase();
-  }
-
-  function sortVoiceList(list, order) {
-    const arr = [...(list || [])];
-    const cmpName = (a, b) =>
-      String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant', { numeric: true, sensitivity: 'base' });
-    if (order === 'name_desc') {
-      return arr.sort((a, b) => cmpName(b, a));
-    }
-    if (order === 'newest') {
-      return arr.sort((a, b) => {
-        const ta = a.createdAt || '', tb = b.createdAt || '';
-        return ta !== tb ? (tb > ta ? 1 : -1) : cmpName(a, b);
-      });
-    }
-    if (order === 'oldest') {
-      return arr.sort((a, b) => {
-        const ta = a.createdAt || '', tb = b.createdAt || '';
-        return ta !== tb ? (ta > tb ? 1 : -1) : cmpName(a, b);
-      });
-    }
-    return arr.sort(cmpName);
-  }
-
-  function getDuplicateVoiceCount() {
-    const seen = new Set();
-    let dupes = 0;
-    for (const v of voiceMeta.voices || []) {
-      const k = normalizedVoiceKey(v.name);
-      if (seen.has(k)) dupes++;
-      else seen.add(k);
-    }
-    return dupes;
-  }
-
-  async function removeDuplicateVoices() {
-    const seen = new Map();
-    const kept = [];
-    const removedIds = [];
-    let selChanged = false;
-
-    for (const v of voiceMeta.voices || []) {
-      const k = normalizedVoiceKey(v.name);
-      if (!seen.has(k)) {
-        seen.set(k, v);
-        kept.push(v);
-      } else {
-        const keptItem = seen.get(k);
-        removedIds.push(v.id);
-        if (voiceObjectUrls[v.id]) {
-          URL.revokeObjectURL(voiceObjectUrls[v.id]);
-          delete voiceObjectUrls[v.id];
-        }
-        await VoiceDB.delete(v.id).catch(() => {});
-        if (!voiceMeta.deletedIds.includes(v.id)) voiceMeta.deletedIds.push(v.id);
-
-        const oldVal = `voice:${v.id}`;
-        const newVal = `voice:${keptItem.id}`;
-        for (const ev of SOUND_EVENTS) {
-          if (settings.sounds[ev.key] === oldVal) {
-            settings.sounds[ev.key] = newVal;
-            selChanged = true;
-          }
-          if (Array.isArray(settings.customPools[ev.key])) {
-            const before = settings.customPools[ev.key].length;
-            settings.customPools[ev.key] = settings.customPools[ev.key].filter((vid) => vid !== v.id);
-            if (settings.customPools[ev.key].length !== before) selChanged = true;
-          }
-        }
-      }
-    }
-
-    if (removedIds.length === 0) return;
-    voiceMeta.voices = kept;
-    saveVoiceMeta();
-    if (selChanged) {
-      settings.selectionsUpdatedAt = new Date().toISOString();
-      saveSettings();
-    }
-    renderSoundSettings();
-    showToast(`🧹 已清理 ${removedIds.length} 條重複語音`);
-    if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
-  }
-
-  async function importVoiceFilesFromInput(fileList, category) {
-    const files = Array.from(fileList || []).sort((a, b) =>
-      String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant', { numeric: true, sensitivity: 'base' })
-    );
-    if (!files.length) return;
-    let addedCount = 0;
-    let skippedCount = 0;
-    let firstId = null;
-    const cat = category && category !== 'all' ? category : 'other';
-    const existingKeys = new Set((voiceMeta.voices || []).map((v) => normalizedVoiceKey(v.name)));
-
-    for (const file of files) {
-      const name = file.name.replace(/\.[^.]+$/, '') || '自訂語音';
-      const normKey = normalizedVoiceKey(name);
-      if (existingKeys.has(normKey)) {
-        skippedCount++;
-        continue;
-      }
-
-      const id = 'v_' + generateUUID().replace(/-/g, '').slice(0, 10);
-      const { ext, mime } = guessExtAndMime(file);
-
-      await VoiceDB.put(id, file);
-      voiceObjectUrls[id] = URL.createObjectURL(file);
-
-      voiceMeta.voices.push({
-        id,
-        name,
-        ext,
-        mime,
-        sizeBytes: file.size || 0,
-        createdAt: new Date().toISOString(),
-        category: cat
-      });
-      existingKeys.add(normKey);
-      voiceMeta.deletedIds = (voiceMeta.deletedIds || []).filter((d) => d !== id);
-      if (!firstId) firstId = id;
-      addedCount++;
-    }
-
-    if (addedCount > 0) {
-      saveVoiceMeta();
-      renderSoundSettings();
-      if (firstId) playVoiceById(firstId);
-      const oversized = files.some((f) => f.size > MAX_VOICE_SYNC_BYTES);
-      const skipNote = skippedCount > 0 ? `（自動略過 ${skippedCount} 條重複）` : '';
-      showToast(
-        oversized
-          ? `🎵 已加入 ${addedCount} 條語音${skipNote}（超過 700KB 僅存本機）`
-          : `🎵 已加入 ${addedCount} 條語音到「${getCategoryInfo(cat).label}」${skipNote}`
-      );
-      if (syncConfig.enabled && syncConfig.token) {
-        syncWithCloud(true);
-      }
-    } else if (skippedCount > 0) {
-      showToast(`ℹ️ 所選 ${skippedCount} 條語音均已存在，未重複加入`);
-    }
-  }
-
-  function updateVoiceCategory(id, newCat) {
-    const v = (voiceMeta.voices || []).find((x) => x.id === id);
-    if (!v) return;
-    v.category = newCat;
-    saveVoiceMeta();
-    renderSoundSettings();
-    if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
-  }
-
-  async function deleteVoiceFromLibrary(id) {
-    if (voiceObjectUrls[id]) {
-      URL.revokeObjectURL(voiceObjectUrls[id]);
-      delete voiceObjectUrls[id];
-    }
-    await VoiceDB.delete(id).catch(() => {});
-    voiceMeta.voices = voiceMeta.voices.filter((v) => v.id !== id);
-    if (!voiceMeta.deletedIds.includes(id)) voiceMeta.deletedIds.push(id);
-    saveVoiceMeta();
-
-    const val = `voice:${id}`;
-    let selChanged = false;
-    for (const ev of SOUND_EVENTS) {
-      if (settings.sounds[ev.key] === val) {
-        settings.sounds[ev.key] = ev.defaultSound;
-        selChanged = true;
-      }
-      if (Array.isArray(settings.customPools[ev.key])) {
-        const before = settings.customPools[ev.key].length;
-        settings.customPools[ev.key] = settings.customPools[ev.key].filter((vid) => vid !== id);
-        if (settings.customPools[ev.key].length !== before) selChanged = true;
-      }
-    }
-    if (selChanged) {
-      settings.selectionsUpdatedAt = new Date().toISOString();
-      saveSettings();
-    }
-
-    renderSoundSettings();
-    showToast('已刪除語音（同步後 Mac 也會移除）');
-    if (syncConfig.enabled && syncConfig.token) {
-      syncWithCloud(true);
-    }
-  }
-
-  function getValidPoolIds(eventKey) {
-    const validSet = new Set((voiceMeta.voices || []).map((v) => v.id));
-    return (settings.customPools[eventKey] || []).filter((id) => validSet.has(id));
-  }
-
-  function toggleVoiceInCustomPool(eventKey, voiceId) {
-    const list = getValidPoolIds(eventKey);
-    const idx = list.indexOf(voiceId);
-    if (idx >= 0) list.splice(idx, 1);
-    else list.push(voiceId);
-    settings.customPools[eventKey] = list;
-    settings.selectionsUpdatedAt = new Date().toISOString();
-    saveSettings();
-    renderSoundSettings();
-    if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
-  }
-
-  function setCustomPoolIds(eventKey, ids) {
-    const validSet = new Set((voiceMeta.voices || []).map((v) => v.id));
-    settings.customPools[eventKey] = ids.filter((id) => validSet.has(id));
-    settings.selectionsUpdatedAt = new Date().toISOString();
-    saveSettings();
-    renderSoundSettings();
-    if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
-  }
-
-  function playVoiceById(id) {
-    const url = voiceObjectUrls[id];
-    if (!url) return;
-    playAudioUrl(url);
-  }
-
-  function playAudioUrl(url) {
-    if (!url) return;
-    try {
-      chimeAudio.pause();
-      chimeAudio.src = url;
-      chimeAudio.currentTime = 0;
-      chimeAudio.volume = 1.0;
-      const p = chimeAudio.play();
-      if (p && p.catch) p.catch((e) => console.warn('Chime playback blocked:', e));
-    } catch (e) {
-      console.warn('Chime error:', e);
-    }
-  }
-
-  function pickNonRepeatingVoice(candidates, eventKey) {
-    if (!candidates || candidates.length === 0) return null;
-    if (candidates.length === 1) {
-      lastRandomVoiceIdBySlot[eventKey] = candidates[0].id;
-      return candidates[0];
-    }
-    const lastId = lastRandomVoiceIdBySlot[eventKey];
-    const filtered = candidates.filter((v) => v.id !== lastId);
-    const pool = filtered.length > 0 ? filtered : candidates;
-    const chosen = pool[Math.floor(Math.random() * pool.length)];
-    lastRandomVoiceIdBySlot[eventKey] = chosen.id;
-    return chosen;
-  }
-
-  function getCandidateVoicesForRandom(selection, eventKey) {
-    // Strictly personal voice library only — NEVER mixes classic built-in chimes!
-    const available = (voiceMeta.voices || []).filter((v) => Boolean(voiceObjectUrls[v.id]));
-    if (selection === RANDOM_ALL_VALUE) {
-      return available;
-    }
-    if (selection.startsWith('random:cat:')) {
-      const cat = selection.slice('random:cat:'.length);
-      return available.filter((v) => (v.category || 'other') === cat);
-    }
-    if (selection === RANDOM_CUSTOM_VALUE) {
-      const idSet = new Set(getValidPoolIds(eventKey));
-      return available.filter((v) => idSet.has(v.id));
-    }
-    return [];
-  }
-
-  function getSoundSrcForEvent(eventKey) {
-    const val = settings.sounds[eventKey];
-    if (!val || val === '无' || val === 'none') return null;
-
-    if (val.startsWith('random:')) {
-      const candidates = getCandidateVoicesForRandom(val, eventKey);
-      const picked = pickNonRepeatingVoice(candidates, eventKey);
-      if (picked && voiceObjectUrls[picked.id]) {
-        return voiceObjectUrls[picked.id];
-      }
-      // Graceful fallback if pool is empty
-      const ev = SOUND_EVENTS.find((e) => e.key === eventKey);
-      const fallback = BUILTIN_SOUNDS.find((s) => s.id === (ev ? ev.defaultSound : 'Ding'));
-      return fallback ? fallback.url : null;
-    }
-
-    if (val.startsWith('voice:')) {
-      const vid = val.slice('voice:'.length);
-      if (voiceObjectUrls[vid]) return voiceObjectUrls[vid];
-      const ev = SOUND_EVENTS.find((e) => e.key === eventKey);
-      const fallback = BUILTIN_SOUNDS.find((s) => s.id === (ev ? ev.defaultSound : 'Ding'));
-      return fallback ? fallback.url : null;
-    }
-
-    const found = BUILTIN_SOUNDS.find((s) => s.id === val);
-    return found ? found.url : null;
-  }
-
-  function playEventSound(eventKey) {
-    const src = getSoundSrcForEvent(eventKey);
-    if (!src) return;
-    playAudioUrl(src);
-  }
+  const { initVoiceLibrary, renderSoundSettings, playEventSound, unlockAudioElements, stopChime } =
+    window.createFocusVoices({ $, VoiceDB, chimeAudio, voiceObjectUrls, VOICE_CATEGORIES, SOUND_EVENTS,
+      BUILTIN_SOUNDS, RANDOM_ALL_VALUE, RANDOM_CUSTOM_VALUE, MAX_VOICE_SYNC_BYTES, settings, voiceMeta,
+      saveSettings, saveVoiceMeta, markSoundSlotUpdated, formatBytes, guessExtAndMime,
+      getCategoryInfo, generateUUID, escapeHtml, showToast });
 
   function prepareKeepaliveBlob() {
     if (keepaliveObjectUrl && keepaliveCurrentMode === settings.ambientType) {
@@ -757,10 +447,10 @@
       return;
     }
     prepareKeepaliveBlob();
-    keepaliveAudio.volume = settings.ambientType === 'quiet' ? 0.25 : 0.65;
+    try { keepaliveAudio.volume = settings.ambientType === 'quiet' ? 0.25 : 0.65; } catch {}
     keepaliveAudio.play()
       .then(() => {
-        updateKeepaliveBadge('鎖屏保活運行中 🎧', true);
+        updateKeepaliveBadge('背景音軌播放中', true);
         updateMediaSession();
       })
       .catch(() => {
@@ -773,7 +463,7 @@
       keepaliveAudio.pause();
       keepaliveAudio.currentTime = 0;
     } catch {}
-    updateKeepaliveBadge('鎖屏保活：待命', false);
+    updateKeepaliveBadge('背景音軌待命', false);
   }
 
   function updateKeepaliveBadge(text, active) {
@@ -785,14 +475,14 @@
   function updateMediaSession() {
     if (!('mediaSession' in navigator)) return;
     try {
-      const title = timerState.inMicroBreak
+      const title = timerState.microEnd
         ? `微休息中 · 閉眼放鬆 ${settings.microBreakSeconds} 秒`
-        : (timerState.mode === 'work'
+        : (!timerState.rest
             ? (settings.stopwatchMode ? 'FocusSync 正計時專注中' : 'FocusSync 專注中')
             : 'FocusSync 長休息中');
-      const artist = timerState.mode === 'work'
+      const artist = !timerState.rest
         ? (settings.promptEnabled ? `隨機提示音每 ${settings.minInterval}–${settings.maxInterval} 分觸發` : '純專注計時（無中途提示音）')
-        : '休息結束將自動提醒';
+        : '休息中';
 
       navigator.mediaSession.metadata = new MediaMetadata({
         title,
@@ -800,17 +490,18 @@
         album: 'FocusSync',
         artwork: [{ src: './icon-512.png', sizes: '512x512', type: 'image/png' }]
       });
-      navigator.mediaSession.playbackState = timerState.running ? 'playing' : 'paused';
+      navigator.mediaSession.playbackState = C.running(timerState) ? 'playing' : 'paused';
       navigator.mediaSession.setActionHandler('play', () => {
-        if (!timerState.running) startTimer();
+        if (!C.running(timerState)) startTimer();
       });
       navigator.mediaSession.setActionHandler('pause', () => {
-        if (timerState.running) pauseTimer();
+        if (C.running(timerState)) pauseTimer();
       });
     } catch {}
   }
 
   async function requestWakeLockIfNeeded() {
+    if (wakeLockSentinel && !wakeLockSentinel.released) return;
     if (!settings.wakeLockEnabled || !('wakeLock' in navigator)) return;
     try {
       wakeLockSentinel = await navigator.wakeLock.request('screen');
@@ -822,22 +513,6 @@
       wakeLockSentinel.release().catch(() => {});
       wakeLockSentinel = null;
     }
-  }
-
-  function unlockAudioElements() {
-    try {
-      const dummyUrl = prepareKeepaliveBlob();
-      chimeAudio.src = dummyUrl;
-      chimeAudio.volume = 0.01;
-      const p = chimeAudio.play();
-      if (p && p.then) {
-        p.then(() => {
-          chimeAudio.pause();
-          chimeAudio.currentTime = 0;
-          chimeAudio.volume = 1.0;
-        }).catch(() => {});
-      }
-    } catch {}
   }
 
   // ==============================
@@ -860,6 +535,10 @@
   function applyModePreset(modeId) {
     const mode = getAllModes().find((m) => m.id === modeId);
     if (!mode) return;
+    if (C.current(timerState)) {
+      renderModePresets();
+      return showToast('請先結束目前的計時，再切換模式');
+    }
     settings.activeModeId = mode.id;
     settings.workMinutes = mode.workMinutes;
     settings.breakMinutes = mode.breakMinutes;
@@ -871,7 +550,7 @@
     settings.promptAlgorithm = mode.promptAlgorithm || 'adaptive';
     saveSettings();
     hydrateSettingsUI();
-    resetTimer('work');
+    renderTimer();
     showToast(`🎯 已切換為「${mode.name}」`);
   }
 
@@ -990,430 +669,233 @@
     });
   }
 
-  // ==============================
-  // Timer & Random Micro-Break Logic (Classic + U-Curve Adaptive Focus Algorithm + Stopwatch)
-  // ==============================
-  function isWorkStopwatch() {
-    return timerState.mode === 'work' && Boolean(settings.stopwatchMode);
+  const localTime = ms => new Date(ms).toTimeString().slice(0,5);
+  const dateKey = d => [d.getFullYear(), String(d.getMonth()+1).padStart(2,'0'), String(d.getDate()).padStart(2,'0')].join('-');
+  const localInput = ms => dateKey(new Date(ms)) + 'T' + localTime(ms);
+  const configuredGoal = () => settings.stopwatchMode ? null : settings.workMinutes * 60;
+  const deviceName = () => syncConfig.deviceName || detectDefaultDeviceName();
+
+  function schedulePrompt(t,now) {
+    t.next = null;
+    if (!settings.promptEnabled || t.rest || !C.running(t) || t.microEnd) return;
+    const progress = C.elapsed(t.work,now)/(t.work.goal || 5400);
+    const candidate = now + 1000*C.interval(settings,progress);
+    if (candidate + settings.microBreakSeconds*1000 + 5000 < (C.deadline(t.work) ?? Infinity)) t.next = candidate;
   }
 
-  function computeRandomIntervalSec(nowMs) {
-    const minSec = Math.max(10, settings.minInterval * 60);
-    const maxSec = Math.max(minSec, settings.maxInterval * 60);
-
-    if (settings.promptAlgorithm !== 'adaptive') {
-      return minSec + Math.random() * (maxSec - minSec);
-    }
-
-    // U-Curve New Focus Algorithm (前密・中疏・後密)
-    let progress = 0;
-    if (isWorkStopwatch()) {
-      const elapsedMs = timerState.running && timerState.stopwatchAnchorMs != null
-        ? Math.max(0, nowMs - timerState.stopwatchAnchorMs)
-        : timerState.elapsedMs;
-      progress = Math.max(0, Math.min(1, elapsedMs / (90 * 60 * 1000)));
-    } else {
-      if (timerState.totalMs <= 0 || !timerState.sessionEndAt) {
-        return minSec + Math.random() * (maxSec - minSec);
-      }
-      const remainingMs = Math.max(0, timerState.sessionEndAt - nowMs);
-      progress = Math.max(0, Math.min(1, 1 - remainingMs / timerState.totalMs));
-    }
-    const span = Math.max(30, maxSec - minSec);
-
-    let low, high;
-    if (progress < 0.35) {
-      // Phase 1 (前 35%：暖機進入心流，提示較密集)
-      low = minSec;
-      high = minSec + 0.55 * span;
-    } else if (progress < 0.70) {
-      // Phase 2 (中段 35%~70%：深度心流巡航，減少打斷頻率)
-      low = minSec + 0.55 * span;
-      high = Math.max(maxSec, minSec + span) * 1.15;
-    } else {
-      // Phase 3 (後 30%：大腦抗疲勞期，重新提高微休息頻率)
-      low = minSec;
-      high = minSec + 0.50 * span;
-    }
-
-    const base = low + Math.random() * Math.max(5, high - low);
-    // Natural ±8% jitter so brain cannot anticipate exact timestamp
-    const jitter = 1 + (Math.random() * 0.16 - 0.08);
-    return Math.max(15, base * jitter);
+  function refreshPrompt() {
+    if (!settings.promptEnabled && timerState.microEnd) { timerState.microEnd = null; stopChime(); }
+    schedulePrompt(timerState,Date.now());
+    saveClock(timerState);
+    renderTimer();
   }
 
-  function scheduleNextMicroBreak(nowMs) {
-    if (!settings.promptEnabled || timerState.mode !== 'work') {
-      timerState.nextMicroBreakAt = null;
+  function saveClock(t) {
+    localStorage.setItem(STORAGE_CLOCK,JSON.stringify(t));
+    timerState = t;
+  }
+
+  function run(action,options = {}) {
+    const now = Date.now();
+    const result = C.step(timerState,action,now,{
+      id:generateUUID,device:deviceName(),workGoal:configuredGoal(),
+      autoRest: settings.autoRest ? settings.breakMinutes*60 : null,
+      purpose:$('purpose').value.trim(),...options
+    });
+    const t = result.state;
+    if (!t.next || action === 'adjust') schedulePrompt(t,now);
+    try {
+      if (result.records.length) saveSessions(result.records);
+      saveClock(t);
+    } catch {
+      showToast('本機空間不足或紀錄異常，未完成儲存。請先匯出備份。');
+      clearInterval(tickHandle);
       return;
     }
-    const randomSec = computeRandomIntervalSec(nowMs);
-    const candidate = nowMs + randomSec * 1000;
-    if (!isWorkStopwatch() && timerState.sessionEndAt && candidate + settings.microBreakSeconds * 1000 >= timerState.sessionEndAt - 5000) {
-      timerState.nextMicroBreakAt = null;
+    previewEnd = 0;
+    if (action !== 'adjust') stopChime();
+    if (result.event && now-result.eventAt < 15000) playEventSound(result.event);
+    if (!C.current(t)) $('purpose').value = '';
+    if (result.event === 'breakEnd' && t.work) showToast('休息結束，準備好再繼續專注');
+    else if (action === 'finish' || result.event === 'focusEnd' || result.event === 'breakEnd')
+      showToast(result.records.length || result.event ? '已儲存計時紀錄' : '未滿 1 秒，沒有新增紀錄');
+    if (result.records.length && $('page-stats').classList.contains('active')) renderStats();
+    resumeRuntime();
+  }
+
+  function resumeRuntime() {
+    clearInterval(tickHandle);
+    if (C.running(timerState)) {
+      tickHandle = setInterval(onTick,400);
+      if (keepaliveAudio.paused) startKeepalive();
+      requestWakeLockIfNeeded();
     } else {
-      timerState.nextMicroBreakAt = candidate;
+      stopKeepalive();
+      releaseWakeLock();
+      if (previewEnd) tickHandle = setInterval(onTick,300);
     }
+    updateMediaSession();
+    renderTimer();
   }
 
   function startTimer() {
-    if (timerState.running) return;
+    if (C.running(timerState)) return;
     unlockAudioElements();
-    const now = Date.now();
-
-    if (!timerState.sessionStartIso && timerState.mode === 'work') {
-      timerState.sessionStartIso = new Date(now).toISOString();
-      if (settings.promptEnabled) {
-        playEventSound('focusStart');
-      }
-    }
-
-    timerState.running = true;
-    if (isWorkStopwatch()) {
-      timerState.stopwatchAnchorMs = now - timerState.elapsedMs;
-      timerState.sessionEndAt = null;
-    } else {
-      timerState.stopwatchAnchorMs = null;
-      timerState.sessionEndAt = now + timerState.remainingMs;
-    }
-
-    if (timerState.mode === 'work' && !timerState.inMicroBreak) {
-      scheduleNextMicroBreak(now);
-    }
-
-    startKeepalive();
-    requestWakeLockIfNeeded();
-    updateMediaSession();
-
-    clearInterval(timerState.tickHandle);
-    timerState.tickHandle = setInterval(onTick, 400);
-    renderTimer();
+    run('start');
   }
+  function pauseTimer() { if (C.running(timerState)) run('pause'); }
 
-  function pauseTimer() {
-    if (!timerState.running) return;
-    const now = Date.now();
-    if (isWorkStopwatch()) {
-      if (timerState.stopwatchAnchorMs != null) {
-        timerState.elapsedMs = Math.max(0, now - timerState.stopwatchAnchorMs);
-      }
-      timerState.stopwatchAnchorMs = null;
-    } else {
-      timerState.remainingMs = Math.max(0, (timerState.sessionEndAt || now) - now);
-      timerState.sessionEndAt = null;
+  function endMicroBreak(play = false) {
+    if (!timerState.microEnd && !previewEnd) return;
+    const preview = !!previewEnd;
+    previewEnd = 0;
+    if (!preview) {
+      timerState.microEnd = null;
+      schedulePrompt(timerState,Date.now());
+      saveClock(timerState);
     }
-    timerState.running = false;
-    timerState.nextMicroBreakAt = null;
-    if (timerState.inMicroBreak) {
-      endMicroBreak(false);
-    }
-    clearInterval(timerState.tickHandle);
-    timerState.tickHandle = null;
-    stopKeepalive();
-    releaseWakeLock();
+    if (play) playEventSound('microBreakEnd',preview);
+    else stopChime();
+    if (!C.running(timerState)) clearInterval(tickHandle);
     updateMediaSession();
     renderTimer();
   }
 
-  function resetTimer(targetMode = timerState.mode) {
-    pauseTimer();
-    timerState.mode = targetMode;
-    const mins = targetMode === 'work' ? settings.workMinutes : settings.breakMinutes;
-    timerState.totalMs = mins * 60 * 1000;
-    timerState.remainingMs = timerState.totalMs;
-    timerState.elapsedMs = 0;
-    timerState.stopwatchAnchorMs = null;
-    timerState.sessionStartIso = null;
-    renderTimer();
-  }
-
-  function finishStopwatchSession() {
-    if (!isWorkStopwatch()) return;
-    const now = Date.now();
-    const finalElapsedMs = timerState.running && timerState.stopwatchAnchorMs != null
-      ? Math.max(0, now - timerState.stopwatchAnchorMs)
-      : timerState.elapsedMs;
-    const elapsedSec = Math.floor(finalElapsedMs / 1000);
-    if (elapsedSec < 10) {
-      showToast('專注時間需滿 10 秒才可寫入紀錄');
-      return;
-    }
-
-    pauseTimer();
-    const durationMins = Math.max(1, Math.round(elapsedSec / 60));
-    const startIso = timerState.sessionStartIso || new Date(now - finalElapsedMs).toISOString();
-    const newSession = {
-      id: generateUUID(),
-      startTime: startIso,
-      endTime: new Date(now).toISOString(),
-      durationMinutes: durationMins,
-      isWorkSession: true,
-      device: syncConfig.deviceName || detectDefaultDeviceName()
-    };
-    sessions.push(newSession);
-    saveSessions();
-    renderStats();
-    playEventSound('focusEnd');
-    showToast(`🎉 正計時完成 ${durationMins} 分鐘專注！已記錄`);
-
-    if (syncConfig.enabled && syncConfig.token) {
-      syncWithCloud(true);
-    }
-
-    timerState.elapsedMs = 0;
-    timerState.stopwatchAnchorMs = null;
-    timerState.sessionStartIso = null;
-    renderTimer();
-  }
-
-  function triggerMicroBreak(nowMs) {
-    timerState.inMicroBreak = true;
-    timerState.nextMicroBreakAt = null;
-    timerState.microBreakEndAt = nowMs + settings.microBreakSeconds * 1000;
-    playEventSound('microBreakStart');
-    if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
-    if (settings.blackoutEnabled) {
-      $('micro-overlay').classList.add('show');
-    }
-    updateMediaSession();
-    renderTimer();
-  }
-
-  function endMicroBreak(playSound = true) {
-    timerState.inMicroBreak = false;
-    timerState.microBreakEndAt = null;
-    $('micro-overlay').classList.remove('show');
-    if (playSound) {
-      playEventSound('microBreakEnd');
-      if (navigator.vibrate) navigator.vibrate(100);
-    }
-    if (timerState.running && timerState.mode === 'work') {
-      scheduleNextMicroBreak(Date.now());
-    }
-    updateMediaSession();
-    renderTimer();
-  }
-
-  function completeCurrentPeriod() {
-    const now = Date.now();
-    const wasWork = timerState.mode === 'work';
-
-    if (timerState.inMicroBreak) {
-      endMicroBreak(false);
-    }
-
-    if (wasWork) {
-      const startIso = timerState.sessionStartIso || new Date(now - settings.workMinutes * 60 * 1000).toISOString();
-      const newSession = {
-        id: generateUUID(),
-        startTime: startIso,
-        endTime: new Date(now).toISOString(),
-        durationMinutes: settings.workMinutes,
-        isWorkSession: true,
-        device: syncConfig.deviceName || detectDefaultDeviceName()
-      };
-      sessions.push(newSession);
-      saveSessions();
-      renderStats();
-      showToast(`🎉 完成 ${settings.workMinutes} 分鐘專注！已記錄`);
-      playEventSound('focusEnd');
-
-      if (syncConfig.enabled && syncConfig.token) {
-        syncWithCloud(true);
-      }
-
-      timerState.mode = 'break';
-      timerState.totalMs = settings.breakMinutes * 60 * 1000;
-      timerState.remainingMs = timerState.totalMs;
-      timerState.sessionStartIso = null;
-      timerState.sessionEndAt = now + timerState.totalMs;
-      timerState.nextMicroBreakAt = null;
-      updateMediaSession();
-      renderTimer();
-    } else {
-      playEventSound('breakEnd');
-      showToast('🔔 長休息結束，準備下一輪專注');
-      resetTimer('work');
-    }
-  }
-
+  let lastTick = '';
   function onTick() {
-    if (!timerState.running) return;
-    const now = Date.now();
-
-    if (isWorkStopwatch()) {
-      timerState.elapsedMs = Math.max(0, now - (timerState.stopwatchAnchorMs || now));
-    } else {
-      timerState.remainingMs = Math.max(0, (timerState.sessionEndAt || now) - now);
-      if (timerState.remainingMs <= 0) {
-        completeCurrentPeriod();
-        return;
-      }
-    }
-
-    if (timerState.inMicroBreak && timerState.microBreakEndAt && now >= timerState.microBreakEndAt) {
-      endMicroBreak(true);
+    const now = Date.now(), t = timerState;
+    if (C.running(t) && now >= (C.deadline(C.current(t)) ?? Infinity)) {
+      run('expire');
       return;
     }
-
-    if (!timerState.inMicroBreak && timerState.nextMicroBreakAt && now >= timerState.nextMicroBreakAt) {
-      triggerMicroBreak(now);
-      return;
+    const end = t.microEnd || previewEnd;
+    if (end && now >= end) return endMicroBreak(now-end<5000);
+    // Both timeupdate and the UI ticker can fire several times in one second.
+    // Always handle deadlines above, but avoid rebuilding unchanged UI.
+    const tickKey = [C.current(t)?.id,C.elapsed(C.current(t),now),end && Math.ceil((end-now)/1000),
+      Math.floor(now/60000)].join('/');
+    if (tickKey===lastTick && !(t.next && now>=t.next)) return;
+    lastTick = tickKey;
+    if (previewEnd) { renderTimer(); return; }
+    if (t.next && now >= t.next) {
+      // A resumed background tab skips missed cues instead of playing a backlog.
+      if (now-t.next < 5000 && C.running(t) && !t.rest && settings.promptEnabled) {
+        t.microEnd = now + settings.microBreakSeconds*1000;
+        t.next = null;
+        playEventSound('microBreakStart');
+        if (navigator.vibrate) navigator.vibrate([120,60,120]);
+        updateMediaSession();
+      } else schedulePrompt(t,now);
+      saveClock(t);
     }
-
     renderTimer();
   }
 
-  keepaliveAudio.addEventListener('timeupdate', () => {
-    if (timerState.running) onTick();
-  });
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      if (timerState.running) {
-        onTick();
-        requestWakeLockIfNeeded();
-      }
-    }
-  });
-
-  function formatMMSS(ms) {
-    const totalSec = Math.ceil(ms / 1000);
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
-    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-
-  function formatStopwatch(ms) {
-    const totalSec = Math.floor(Math.max(0, ms) / 1000);
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
-    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-
-  function getTodayCompletedCount() {
-    const now = new Date();
-    const start5AM = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 5, 0, 0, 0);
-    if (now.getHours() < 5) start5AM.setDate(start5AM.getDate() - 1);
-    const next5AM = new Date(start5AM.getTime() + 24 * 3600 * 1000);
-    return sessions.filter((s) => {
-      if (!s.isWorkSession) return false;
-      const t = new Date(s.endTime || s.startTime).getTime();
-      return t >= start5AM.getTime() && t < next5AM.getTime();
-    }).length;
-  }
-
+  let todayCache;
   function renderTimer() {
-    const stopwatch = isWorkStopwatch();
-    $('time-display').textContent = stopwatch
-      ? formatStopwatch(timerState.elapsedMs)
-      : formatMMSS(timerState.remainingMs);
-
-    let ratio = 0;
-    if (stopwatch) {
-      const elapsedSec = Math.floor(timerState.elapsedMs / 1000);
-      ratio = elapsedSec > 0 ? ((elapsedSec % 3600) / 3600 || 1) : 0;
-    } else {
-      ratio = timerState.totalMs > 0 ? (1 - timerState.remainingMs / timerState.totalMs) : 0;
-    }
-    const offset = RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(1, ratio)));
+    const now = Date.now(), t = timerState, p = C.current(t), running = C.running(t);
+    const goal = p ? p.goal : configuredGoal(), seconds = C.elapsed(p,now);
+    const up = goal == null, rest = !!t.rest;
+    const end = t.microEnd || previewEnd;
+    const left = Math.max(0,Math.ceil((end-now)/1000));
+    $('time-display').textContent = C.clock(up ? seconds : goal-seconds);
+    $('time-display').classList.toggle('hours', $('time-display').textContent.length > 5);
+    const kind = rest ? '休息' : '專注';
+    $('state-label').textContent = end ? '微休息 · '+left+' 秒' :
+      (running ? kind+'中' : p ? kind+'已暫停' : '準備專注');
+    $('micro-overlay').classList.toggle('show',!!(end && settings.blackoutEnabled));
+    $('micro-countdown').textContent = String(left);
+    const range = $('time-range');
+    const finish = C.deadline(p) ?? now+(goal-seconds)*1000;
+    const nextDay = dateKey(new Date(now)) !== dateKey(new Date(finish));
+    range.textContent = up ? (running ? localTime(p.anchor)+' 起' : '不限時間') :
+      (running ? '預計 ' : localTime(now)+' → ')+(nextDay?'明天 ':'')+localTime(finish)+(running?' 結束':'');
+    range.disabled = up || !!p;
     const ring = $('ring-progress');
+    const ratio = up ? (seconds % 3600)/3600 : (goal-seconds)/goal;
     ring.style.strokeDasharray = String(RING_CIRCUMFERENCE);
-    ring.style.strokeDashoffset = String(offset);
-    ring.classList.toggle('break-mode', timerState.mode === 'break');
-    ring.classList.toggle('micro-mode', timerState.inMicroBreak);
-    ring.classList.toggle('stopwatch-mode', stopwatch && !timerState.inMicroBreak);
-
-    $('mode-work').classList.toggle('active', timerState.mode === 'work');
-    $('mode-break').classList.toggle('active', timerState.mode === 'break');
-
-    const btn = $('btn-toggle');
-    if (timerState.running) {
-      btn.textContent = '⏸ 暫停';
-      btn.classList.add('running');
-    } else {
-      btn.textContent = timerState.mode === 'work' ? '▶ 開始專注' : '▶ 開始休息';
-      btn.classList.remove('running');
+    ring.style.strokeDashoffset = String(RING_CIRCUMFERENCE*(1-ratio));
+    ring.classList.toggle('break-mode',rest);
+    ring.classList.toggle('micro-mode',!!end);
+    $('page-timer').classList.toggle('resting',rest);
+    $('purpose').disabled = !!p;
+    if (p && $('purpose').value!==t.purpose) $('purpose').value = t.purpose;
+    $('quick-mode-select').disabled = !!p;
+    $('set-stopwatch').disabled = !!p;
+    for (const [key,active] of [['mode-work',!rest&&!up],['mode-up',!rest&&up],['mode-break',rest]]) {
+      $(key).classList.toggle('active',active);
+      $(key).setAttribute('aria-pressed',String(active));
+      $(key).disabled = !!p && (key!=='mode-break' || rest);
     }
-
-    const finishBtn = $('btn-finish-stopwatch');
-    if (finishBtn) {
-      finishBtn.style.display = (stopwatch && timerState.elapsedMs >= 10000) ? '' : 'none';
+    $('duration-row').hidden = up;
+    $('edit-duration').hidden = !!p;
+    $('time-minus').disabled = goal-seconds <= 300;
+    $('time-plus').disabled = goal>=86400;
+    $('btn-toggle').textContent = !p ? '開始專注' : running ? '暫停' : '繼續'+kind;
+    $('btn-rest').hidden = !p || (rest && !C.canResume(t));
+    $('btn-rest').textContent = rest ? '繼續專注' : '中途休息';
+    $('btn-finish').hidden = !p;
+    $('btn-finish').textContent = rest && C.canResume(t) ? '全部結束' : '結束並儲存';
+    $('btn-reset').hidden = false;
+    $('btn-reset').textContent = p ? '重設' : '清除';
+    $('btn-reset').title = p ? '捨棄尚未儲存的這段計時' : '清除目的';
+    $('btn-test-micro').hidden = rest;
+    $('btn-test-micro').textContent = end ? '停止' : '試聽提醒';
+    $('timer-note').textContent = p ?
+      '本輪專注 '+C.clock(C.elapsed(t.work,now))+'　休息 '+C.clock(t.previousRest+C.elapsed(t.rest,now)) : '';
+    $('timer-note').hidden = !p;
+    $('badge-micro').textContent = rest ? '休息時間獨立記錄' : settings.promptEnabled ?
+      '每 '+settings.minInterval+(settings.minInterval!==settings.maxInterval?'–'+settings.maxInterval:'')+' 分 · 微休息 '+settings.microBreakSeconds+' 秒' : '隨機提醒已關閉';
+    const key = dateKey(new Date(now));
+    if (!todayCache || todayCache.key!==key || todayCache.list!==sessions) {
+      const range = C.period(new Date(now),'day');
+      const totals = {work:0,rest:0};
+      for (const s of sessions) totals[s.isWorkSession?'work':'rest'] += C.overlap(s,range.from,range.until);
+      todayCache = {key,list:sessions,...range,...totals};
     }
-
-    if (timerState.inMicroBreak && timerState.microBreakEndAt) {
-      const leftSec = Math.max(1, Math.ceil((timerState.microBreakEndAt - Date.now()) / 1000));
-      $('state-label').textContent = `微休息倒數中：閉眼 ${leftSec} 秒`;
-      $('micro-countdown').textContent = String(leftSec);
-    } else if (timerState.running) {
-      if (stopwatch) {
-        $('state-label').textContent = settings.promptEnabled
-          ? '正計時專注中 · 隨機微休息已啟動'
-          : '正計時專注中';
-      } else {
-        $('state-label').textContent = timerState.mode === 'work'
-          ? (settings.promptEnabled ? '專注中 · 隨機微休息已啟動' : '專注計時中')
-          : '長休息放鬆中';
-      }
-    } else {
-      if (stopwatch) {
-        $('state-label').textContent = timerState.elapsedMs >= 10000
-          ? '正計時已暫停 · 可點「✓ 完成記錄」存檔'
-          : '正計時模式 · 準備開始專注';
-      } else {
-        $('state-label').textContent = timerState.mode === 'work' ? '準備開始專注' : '準備開始長休息';
-      }
-    }
-
-    $('badge-today').textContent = `今日完成：${getTodayCompletedCount()} 次`;
-    const algoTag = settings.promptAlgorithm === 'adaptive' ? '新算法' : '真隨機';
-    $('badge-micro').textContent = settings.promptEnabled
-      ? `微休息(${algoTag})：${settings.minInterval}–${settings.maxInterval} 分 / ${settings.microBreakSeconds} 秒`
-      : '隨機微休息：已關閉';
+    const live = running ? Math.max(0,Math.floor((Math.min(now,C.deadline(p)??now)-Math.max(p.anchor,todayCache.from))/1000)) : 0;
+    $('today-work').textContent = C.clock(todayCache.work+(rest?0:live));
+    $('today-rest').textContent = C.clock(todayCache.rest+(rest?live:0));
   }
 
-  // ==============================
-  // GitHub Private Gist Cloud Sync (Sessions + Categorized Voice Library + Custom Random Pools)
-  // ==============================
-  function normalizeSession(s) {
-    return {
-      id: String(s.id || generateUUID()).toLowerCase(),
-      startTime: new Date(s.startTime).toISOString(),
-      endTime: new Date(s.endTime || s.startTime).toISOString(),
-      durationMinutes: Number(s.durationMinutes) || 1,
-      isWorkSession: s.isWorkSession !== false,
-      device: s.device || 'Unknown'
-    };
+  function selectTimer(up) {
+    if (C.current(timerState)) return;
+    settings.stopwatchMode = up;
+    markManualParameterEdit();
+    saveSettings();
+    hydrateSettingsUI();
+    renderTimer();
   }
-
-  function mergeSessions(localList, remoteList) {
-    const byId = new Map();
-    for (const raw of [...remoteList, ...localList]) {
-      if (!raw || !raw.startTime) continue;
-      const item = normalizeSession(raw);
-      if (!byId.has(item.id)) byId.set(item.id, item);
-    }
-    const sorted = Array.from(byId.values()).sort(
-      (a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime()
-    );
-    const deduped = [];
-    for (const item of sorted) {
-      const last = deduped[deduped.length - 1];
-      if (
-        last &&
-        Math.abs(new Date(last.startTime).getTime() - new Date(item.startTime).getTime()) < 5000 &&
-        last.durationMinutes === item.durationMinutes &&
-        last.isWorkSession === item.isWorkSession
-      ) {
-        continue;
-      }
-      deduped.push(item);
-    }
-    return deduped;
+  function setMinutes(n) {
+    settings.workMinutes = Math.min(1440,Math.max(1,n));
+    selectTimer(false);
   }
-
-  function voiceGistFileName(v) {
-    return `voice_${v.id}.${v.ext || 'm4a'}.b64`;
+  let choosingRest = false;
+  function openDuration(rest) {
+    choosingRest = rest;
+    $('duration-title').textContent = rest ? (timerState.work?'中途休息':'開始休息') : '專注時間';
+    $('duration').value = rest ? settings.breakMinutes : settings.workMinutes;
+    $('duration-help').textContent = rest ? (timerState.work ?
+      '專注會先儲存。休息時間另計，隨時可以繼續原本的專注。' : '休息會單獨記錄。選擇自由計時，直到手動結束。') : '可以設定 1 到 1,440 分鐘，計時中也能加減。';
+    $('save-duration').textContent = rest ? '開始休息' : '設定';
+    const choices = $('duration-presets');
+    choices.replaceChildren();
+    for (const n of rest ? [5,10,20,null] : [25,50,90,120]) {
+      const btn = document.createElement('button');
+      btn.type='button';
+      btn.textContent = n == null ? '自由計時' : n+' 分';
+      btn.onclick = () => {
+        if (n) $('duration').value = n;
+        else { $('duration-dialog').close(); startRest(null); }
+      };
+      choices.appendChild(btn);
+    }
+    $('duration-dialog').showModal();
+  }
+  function startRest(goal) {
+    if (timerState.rest) return;
+    unlockAudioElements();
+    run('rest',{restGoal:goal});
   }
 
   function setSyncPill(state, text) {
@@ -1423,320 +905,92 @@
     $('top-sync-label').textContent = text;
   }
 
-  async function githubFetch(url, token, options = {}) {
-    const res = await fetch(url, {
-      ...options,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(options.headers || {})
+  function enqueueSync(delay = 1100) {
+    if (!syncConfig.enabled || !syncConfig.token) return;
+    if (syncing) { queued = true; return; }
+    clearTimeout(syncTimer);
+    setSyncPill('',navigator.onLine ? '待同步' : '離線待同步');
+    syncTimer = setTimeout(()=>syncWithCloud(true),delay);
+  }
+
+  function voiceIndex() {
+    return {schemaVersion:1,voices:voiceMeta.voices,deletedIds:voiceMeta.deletedIds,
+      selections:settings.sounds,customPools:settings.customPools,
+      selectionsUpdatedAt:settings.selectionsUpdatedAt,slotUpdatedAt:settings.slotUpdatedAt};
+  }
+
+  function applyVoiceIndex(index,blobs) {
+    const prev = voiceIndex();
+    const {voices,deletedIds,selections,customPools,slotUpdatedAt,selectionsUpdatedAt} = index;
+    Object.assign(voiceMeta,{voices,deletedIds});
+    Object.assign(settings,{sounds:selections,customPools,slotUpdatedAt,selectionsUpdatedAt});
+    let changed = !FocusCloud.same(prev,voiceIndex());
+    for (const v of voices) {
+      if (blobs.has(v.id) && !voiceObjectUrls[v.id]) {
+        voiceObjectUrls[v.id] = URL.createObjectURL(blobs.get(v.id));
+        changed = true;
       }
-    });
-    if (!res.ok) {
-      if (res.status === 401) throw new Error('Token 無效或已過期（401），請確認已勾選 gist 權限');
-      if (res.status === 404) throw new Error('找不到該 Gist ID（404），可清空 Gist ID 讓系統自動尋找');
-      const txt = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status}: ${txt.slice(0, 120)}`);
     }
-    return res.json();
+    if (changed) {
+      saveVoiceMeta(false);
+      saveSettings();
+      renderSoundSettings();
+    }
   }
 
-  async function resolveGistFileContent(fileObj) {
-    if (!fileObj) return null;
-    if (!fileObj.truncated && typeof fileObj.content === 'string' && fileObj.content.length > 0) {
-      return fileObj.content;
-    }
-    if (fileObj.raw_url) {
-      // IMPORTANT: Do NOT send Authorization header to gist.githubusercontent.com!
-      // Sending custom headers triggers a CORS OPTIONS preflight which returns 403 Forbidden;
-      // raw_url already includes the secret capability hash and allows CORS simple GET (*).
-      const res = await fetch(fileObj.raw_url, { cache: 'no-store' });
-      if (!res.ok) {
-        throw new Error(`下載雲端音檔失敗 (HTTP ${res.status})`);
-      }
-      return await res.text();
-    }
-    return fileObj.content || null;
-  }
-
-  function buildLocalVoiceIndexObj() {
-    return {
-      schemaVersion: 1,
-      updatedAt: new Date().toISOString(),
-      voices: (voiceMeta.voices || []).map((v) => ({
-        id: v.id,
-        name: v.name,
-        ext: v.ext || 'm4a',
-        mime: v.mime || 'audio/mp4',
-        sizeBytes: v.sizeBytes || 0,
-        createdAt: v.createdAt || new Date().toISOString(),
-        category: v.category || 'other'
-      })),
-      deletedIds: [...new Set(voiceMeta.deletedIds || [])].sort(),
-      selections: { ...settings.sounds },
-      customPools: { ...(settings.customPools || {}) },
-      selectionsUpdatedAt: settings.selectionsUpdatedAt || '1970-01-01T00:00:00Z'
-    };
-  }
-
-  let isSyncingNow = false;
   async function syncWithCloud(silent = false) {
-    const token = (syncConfig.token || '').trim();
-    if (!token) {
-      setSyncPill('', '本機模式');
-      if (!silent) showToast('請先在「設定」填入 GitHub Token 或貼上 Mac 配置碼');
+    const token = syncConfig.token.trim();
+    let bound = syncConfig.gistId.trim();
+    if (!token || !syncConfig.enabled) {
+      setSyncPill('','本機模式');
+      if (!silent) showToast('請先到設定啟用同步並貼上配置碼或 Token');
       return;
     }
-    if (isSyncingNow) return;
-    isSyncingNow = true;
-    setSyncPill('syncing', '同步中…');
-    $('sync-status-text').textContent = '正在連線至 GitHub 私密 Gist 同步紀錄與語音庫…';
-
+    if (syncing) { queued = true; return; }
+    if (!navigator.onLine) {
+      setSyncPill('error','離線待同步');
+      $('sync-status-text').textContent = '離線中，網路恢復後會再試。';
+      return;
+    }
+    clearTimeout(syncTimer);
+    syncing = true;
+    const status = $('sync-status-text');
+    function progress(text) { setSyncPill('syncing',text); status.textContent = text; }
+    const check = () => {
+      if (!syncConfig.enabled || token!==syncConfig.token.trim() || bound!==syncConfig.gistId.trim())
+        throw Error('同步設定已變更，已停止原本的同步');
+    };
     try {
-      let gistId = (syncConfig.gistId || '').trim();
-
-      if (!gistId) {
-        const list = await githubFetch('https://api.github.com/gists?per_page=30', token);
-        const found = list.find(
-          (g) => (g.files && g.files[SESSIONS_FILENAME]) || g.description === GIST_DESCRIPTION
-        );
-        if (found) {
-          gistId = found.id;
-          syncConfig.gistId = gistId;
-          $('set-gist-id').value = gistId;
+      progress('同步中…');
+      const result = await FocusCloud.sync({
+        id:bound,token,events:SOUND_EVENTS,limit:MAX_VOICE_SYNC_BYTES,db:VoiceDB,check,progress,
+        bind(id) {
+          bound = syncConfig.gistId = id;
+          $('set-gist-id').value = id;
           saveSyncConfig();
-        } else {
-          const initialFiles = {
-            [SESSIONS_FILENAME]: {
-              content: JSON.stringify(
-                { schemaVersion: 1, updatedAt: new Date().toISOString(), sessions: sessions.map(normalizeSession) },
-                null,
-                2
-              )
-            },
-            [VOICE_INDEX_FILENAME]: {
-              content: JSON.stringify(buildLocalVoiceIndexObj(), null, 2)
-            }
-          };
-          for (const v of voiceMeta.voices) {
-            const blob = await VoiceDB.get(v.id);
-            if (blob && blob.size <= MAX_VOICE_SYNC_BYTES) {
-              initialFiles[voiceGistFileName(v)] = { content: arrayBufferToBase64(await blob.arrayBuffer()) };
-            }
-          }
-          const created = await githubFetch('https://api.github.com/gists', token, {
-            method: 'POST',
-            body: JSON.stringify({
-              description: GIST_DESCRIPTION,
-              public: false,
-              files: initialFiles
-            })
-          });
-          syncConfig.gistId = created.id;
-          syncConfig.lastSyncAt = new Date().toISOString();
-          $('set-gist-id').value = created.id;
-          saveSyncConfig();
-          setSyncPill('synced', `已同步 (${sessions.length})`);
-          $('sync-status-text').textContent = `已建立私密雲端（${sessions.length} 筆紀錄 · ${voiceMeta.voices.length} 條語音）。`;
-          if (!silent) showToast('✅ 已建立雲端並完成同步');
-          return;
-        }
-      }
-
-      const gist = await githubFetch(`https://api.github.com/gists/${gistId}`, token);
-      const gistFiles = gist.files || {};
-
-      // 1. Merge Focus Sessions
-      let remoteSessions = [];
-      if (gistFiles[SESSIONS_FILENAME]) {
-        const rawStr = await resolveGistFileContent(gistFiles[SESSIONS_FILENAME], token);
-        if (rawStr) {
-          const parsed = JSON.parse(rawStr);
-          if (Array.isArray(parsed.sessions)) remoteSessions = parsed.sessions;
-        }
-      }
-      const mergedSessions = mergeSessions(sessions, remoteSessions);
-      const remoteSessionsNorm = mergeSessions([], remoteSessions);
-      sessions = mergedSessions;
-      saveSessions();
-
-      // 2. Merge Personal Voice Library + Categories + Custom Pools
-      let remoteIndex = null;
-      if (gistFiles[VOICE_INDEX_FILENAME]) {
-        const rawIdx = await resolveGistFileContent(gistFiles[VOICE_INDEX_FILENAME], token);
-        if (rawIdx) {
-          try { remoteIndex = JSON.parse(rawIdx); } catch {}
-        }
-      }
-
-      const mergedDeletedSet = new Set([
-        ...(voiceMeta.deletedIds || []),
-        ...((remoteIndex && remoteIndex.deletedIds) || [])
-      ]);
-
-      for (const delId of mergedDeletedSet) {
-        if (voiceObjectUrls[delId]) {
-          URL.revokeObjectURL(voiceObjectUrls[delId]);
-          delete voiceObjectUrls[delId];
-        }
-        await VoiceDB.delete(delId).catch(() => {});
-      }
-
-      const mergedVoiceMap = new Map();
-      // Prefer remote category/meta if present, fall back to local
-      for (const v of [...((remoteIndex && remoteIndex.voices) || []), ...(voiceMeta.voices || [])]) {
-        if (v && v.id && !mergedDeletedSet.has(v.id) && !mergedVoiceMap.has(v.id)) {
-          mergedVoiceMap.set(v.id, Object.assign({ category: 'other' }, v));
-        }
-      }
-      const candidateVoices = Array.from(mergedVoiceMap.values()).sort(
-        (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0)
-      );
-
-      // Check which voices already exist locally vs need download
-      const existingRows = await VoiceDB.getAll();
-      const localBlobMap = new Map();
-      for (const r of existingRows) {
-        if (r && r.blob) localBlobMap.set(r.id, r.blob);
-      }
-
-      const missingVoices = candidateVoices.filter((v) => !localBlobMap.has(v.id) && gistFiles[voiceGistFileName(v)]);
-      let downloadedCount = 0;
-
-      // Parallel download in batches of 6 for fast 78+ voice sync!
-      const CONCURRENCY = 6;
-      for (let i = 0; i < missingVoices.length; i += CONCURRENCY) {
-        const batch = missingVoices.slice(i, i + CONCURRENCY);
-        await Promise.all(
-          batch.map(async (v) => {
-            const gf = gistFiles[voiceGistFileName(v)];
-            const b64 = await resolveGistFileContent(gf);
-            if (b64) {
-              const blob = base64ToBlob(b64, v.mime);
-              await VoiceDB.put(v.id, blob);
-              localBlobMap.set(v.id, blob);
-            }
-            downloadedCount++;
-            setSyncPill('syncing', `下載語音 ${downloadedCount}/${missingVoices.length}`);
-            $('sync-status-text').textContent = `正在高速下載語音庫 (${downloadedCount}/${missingVoices.length})…`;
-          })
-        );
-      }
-
-      const finalVoices = [];
-      for (const v of candidateVoices) {
-        const blob = localBlobMap.get(v.id);
-        if (blob) {
-          if (!voiceObjectUrls[v.id]) {
-            voiceObjectUrls[v.id] = URL.createObjectURL(blob);
-          }
-          finalVoices.push(v);
-        }
-      }
-
-      voiceMeta.voices = finalVoices;
-      voiceMeta.deletedIds = Array.from(mergedDeletedSet).sort();
-      saveVoiceMeta();
-
-      if (
-        remoteIndex &&
-        remoteIndex.selectionsUpdatedAt &&
-        remoteIndex.selectionsUpdatedAt > (settings.selectionsUpdatedAt || '1970-01-01T00:00:00Z')
-      ) {
-        if (remoteIndex.selections) {
-          for (const ev of SOUND_EVENTS) {
-            if (remoteIndex.selections[ev.key]) {
-              settings.sounds[ev.key] = remoteIndex.selections[ev.key];
-            }
-          }
-        }
-        if (remoteIndex.customPools) {
-          settings.customPools = { ...remoteIndex.customPools };
-        }
-        settings.selectionsUpdatedAt = remoteIndex.selectionsUpdatedAt;
-      }
-
-      const validVoiceIds = new Set(finalVoices.map((v) => v.id));
-      const validVoiceVals = new Set(finalVoices.map((v) => `voice:${v.id}`));
-      for (const ev of SOUND_EVENTS) {
-        const cur = settings.sounds[ev.key];
-        if (cur && cur.startsWith('voice:') && !validVoiceVals.has(cur)) {
-          settings.sounds[ev.key] = ev.defaultSound;
-        }
-        if (Array.isArray(settings.customPools[ev.key])) {
-          settings.customPools[ev.key] = settings.customPools[ev.key].filter((id) => validVoiceIds.has(id));
-        }
-      }
-      saveSettings();
-
-      // 3. Incremental PATCH back to Gist
-      const patchFiles = {};
-
-      if (JSON.stringify(mergedSessions) !== JSON.stringify(remoteSessionsNorm) || !gistFiles[SESSIONS_FILENAME]) {
-        patchFiles[SESSIONS_FILENAME] = {
-          content: JSON.stringify(
-            { schemaVersion: 1, updatedAt: new Date().toISOString(), sessions: mergedSessions },
-            null,
-            2
-          )
-        };
-      }
-
-      for (const v of finalVoices) {
-        const fname = voiceGistFileName(v);
-        if (!gistFiles[fname]) {
-          const blob = await VoiceDB.get(v.id);
-          if (blob && blob.size <= MAX_VOICE_SYNC_BYTES) {
-            patchFiles[fname] = { content: arrayBufferToBase64(await blob.arrayBuffer()) };
-          }
-        }
-      }
-
-      for (const fname of Object.keys(gistFiles)) {
-        if (fname.startsWith('voice_') && fname.endsWith('.b64')) {
-          const isDel = voiceMeta.deletedIds.some((delId) => fname.startsWith(`voice_${delId}.`));
-          if (isDel) patchFiles[fname] = null;
-        }
-      }
-
-      const finalIdx = buildLocalVoiceIndexObj();
-      const idxChanged =
-        !remoteIndex ||
-        JSON.stringify(remoteIndex.voices || []) !== JSON.stringify(finalIdx.voices) ||
-        JSON.stringify(remoteIndex.deletedIds || []) !== JSON.stringify(finalIdx.deletedIds) ||
-        JSON.stringify(remoteIndex.selections || {}) !== JSON.stringify(finalIdx.selections) ||
-        JSON.stringify(remoteIndex.customPools || {}) !== JSON.stringify(finalIdx.customPools) ||
-        (remoteIndex.selectionsUpdatedAt || '') < finalIdx.selectionsUpdatedAt;
-
-      if (idxChanged) {
-        patchFiles[VOICE_INDEX_FILENAME] = { content: JSON.stringify(finalIdx, null, 2) };
-      }
-
-      if (Object.keys(patchFiles).length > 0) {
-        await githubFetch(`https://api.github.com/gists/${gistId}`, token, {
-          method: 'PATCH',
-          body: JSON.stringify({ files: patchFiles })
-        });
-      }
-
-      syncConfig.lastSyncAt = new Date().toISOString();
+        },
+        index:voiceIndex,apply:applyVoiceIndex,records:()=>sessions,urls:voiceObjectUrls,
+        mergeRecords:rows=>saveSessions(rows,false),encode:arrayBufferToBase64,decode:base64ToBlob
+      });
+      check();
+      syncingLast = Date.now();
+      syncConfig.lastSyncAt = new Date(syncingLast).toISOString();
       saveSyncConfig();
-      const timeStr = new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
-      setSyncPill('synced', `已同步 (${mergedSessions.length})`);
-      $('sync-status-text').textContent = `同步完成（${mergedSessions.length} 筆紀錄 · ${finalVoices.length} 條語音 · ${timeStr}）。`;
-      renderTimer();
-      renderStats();
-      renderSoundSettings();
-      if (!silent) showToast(`✅ 同步成功！${mergedSessions.length} 筆紀錄 · ${finalVoices.length} 條語音`);
-    } catch (err) {
-      console.error('Sync error:', err);
-      setSyncPill('error', '同步失敗');
-      $('sync-status-text').textContent = `同步失敗：${err.message}`;
-      if (!silent) showToast(`❌ ${err.message}`);
+      const msg = [result.count+' 筆紀錄',result.voices+' 個雲端音檔',
+        result.local ? result.local+' 個僅存本機' : '',result.atCapacity?'雲端已達檔案上限':'',result.missing ? result.missing+' 個音檔待補齊' : ''].filter(Boolean).join(' · ');
+      setSyncPill(result.missing || result.atCapacity?'error':'synced',result.atCapacity?'雲端已滿':result.missing?'音檔待補齊':'已同步');
+      status.textContent = localTime(syncingLast)+' · '+msg;
+      if (!silent || result.missing) showToast(msg);
+    } catch (e) {
+      const msg = e.name==='AbortError' ? '連線逾時，請重試' : e.name==='SyntaxError' ? '雲端資料格式錯誤，已停止寫入' : e.message;
+      setSyncPill(syncConfig.enabled?'error':'',syncConfig.enabled?'待重試':'本機模式');
+      status.textContent = '同步未完成 · '+msg;
+      if (!silent) showToast(msg);
     } finally {
-      isSyncingNow = false;
+      syncing = false;
+      renderTimer();
+      if ($('page-stats').classList.contains('active')) renderStats();
+      if (queued) { queued = false; enqueueSync(400); }
     }
   }
 
@@ -1747,10 +1001,11 @@
     if (b64.startsWith('FOCUSSYNC:')) b64 = b64.slice('FOCUSSYNC:'.length);
     try {
       const obj = JSON.parse(atob(b64));
-      if (!obj.token) return false;
+      if (typeof obj.token !== 'string' || !obj.token.trim() ||
+          (obj.gistId && !/^[a-f0-9]{1,64}$/i.test(obj.gistId))) return false;
       syncConfig.enabled = true;
       syncConfig.token = obj.token;
-      if (obj.gistId) syncConfig.gistId = obj.gistId;
+      syncConfig.gistId = obj.gistId || '';
       saveSyncConfig();
       hydrateSettingsUI();
       showToast('✅ 已匯入 Mac 同步配置，開始下載紀錄與語音庫…');
@@ -1761,193 +1016,142 @@
     }
   }
 
-  // ==============================
-  // Statistics Dashboard
-  // ==============================
-  function startOfDay(d) {
-    return new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  }
-
-  function startOfWeek(d) {
-    const diff = (d.getDay() + 6) % 7;
-    const s = startOfDay(d);
-    s.setDate(s.getDate() - diff);
-    return s;
-  }
-
-  function formatDurationShort(mins) {
-    const h = Math.floor(mins / 60);
-    const m = mins % 60;
-    return h > 0 ? `${h}小時${m}分鐘` : `${m}分鐘`;
-  }
-
-  function calculateStreak(workSessions) {
-    const daySet = new Set(
-      workSessions.map((s) => {
-        const d = new Date(s.startTime);
-        return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-      })
-    );
-    let streak = 0;
-    const cursor = startOfDay(new Date());
-    while (true) {
-      const key = `${cursor.getFullYear()}-${cursor.getMonth()}-${cursor.getDate()}`;
-      if (!daySet.has(key)) break;
-      streak += 1;
-      cursor.setDate(cursor.getDate() - 1);
-    }
-    return streak;
-  }
-
-  function canGoNextPeriod() {
-    const now = new Date();
-    const cur = statsState.currentDate;
-    if (statsState.period === 'day') return startOfDay(cur) < startOfDay(now);
-    if (statsState.period === 'week') return startOfWeek(cur) < startOfWeek(now);
-    if (statsState.period === 'month') {
-      return cur.getFullYear() < now.getFullYear() || (cur.getFullYear() === now.getFullYear() && cur.getMonth() < now.getMonth());
-    }
-    return cur.getFullYear() < now.getFullYear();
-  }
-
   function navigatePeriod(delta) {
-    const d = new Date(statsState.currentDate);
-    if (statsState.period === 'day') d.setDate(d.getDate() + delta);
-    else if (statsState.period === 'week') d.setDate(d.getDate() + delta * 7);
-    else if (statsState.period === 'month') d.setMonth(d.getMonth() + delta);
-    else d.setFullYear(d.getFullYear() + delta);
+    const {from,until} = C.period(statsState.currentDate,statsState.period);
+    statsState.currentDate = new Date(delta < 0 ? from-1 : Math.min(Date.now(),until));
+    visibleRows = 25;
+    renderStats();
+  }
+  function chooseDate(d) {
     statsState.currentDate = d;
+    statsState.period = 'day';
+    visibleRows = 25;
     renderStats();
   }
 
   function renderStats() {
-    const workSessions = sessions.filter((s) => s.isWorkSession !== false);
-    const cur = statsState.currentDate;
-    let points = [];
-    let title = '';
-
-    if (statsState.period === 'day') {
-      const dayStart = startOfDay(cur);
-      title = `${cur.getFullYear()}年${cur.getMonth() + 1}月${cur.getDate()}日`;
-      for (let h = 0; h < 24; h++) {
-        const s0 = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate(), h).getTime();
-        const s1 = s0 + 3600 * 1000;
-        const matched = workSessions.filter((s) => {
-          const t = new Date(s.startTime).getTime();
-          return t >= s0 && t < s1;
-        });
-        const val = statsState.unit === 'time'
-          ? matched.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0)
-          : matched.length;
-        points.push({ label: h % 3 === 0 ? String(h).padStart(2, '0') : '', rawLabel: `${h}:00`, value: val });
-      }
-    } else if (statsState.period === 'week') {
-      const wStart = startOfWeek(cur);
-      const wEnd = new Date(wStart);
-      wEnd.setDate(wEnd.getDate() + 6);
-      title = `${wStart.getMonth() + 1}/${wStart.getDate()} - ${wEnd.getMonth() + 1}/${wEnd.getDate()}`;
-      const names = ['一', '二', '三', '四', '五', '六', '日'];
-      for (let i = 0; i < 7; i++) {
-        const s0 = new Date(wStart.getFullYear(), wStart.getMonth(), wStart.getDate() + i).getTime();
-        const s1 = s0 + 24 * 3600 * 1000;
-        const matched = workSessions.filter((s) => {
-          const t = new Date(s.startTime).getTime();
-          return t >= s0 && t < s1;
-        });
-        const val = statsState.unit === 'time'
-          ? matched.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0)
-          : matched.length;
-        points.push({ label: `週${names[i]}`, rawLabel: `週${names[i]}`, value: val });
-      }
-    } else if (statsState.period === 'month') {
-      const y = cur.getFullYear(), m = cur.getMonth();
-      const daysInMonth = new Date(y, m + 1, 0).getDate();
-      title = `${y}年${m + 1}月`;
-      for (let d = 1; d <= daysInMonth; d++) {
-        const s0 = new Date(y, m, d).getTime();
-        const s1 = new Date(y, m, d + 1).getTime();
-        const matched = workSessions.filter((s) => {
-          const t = new Date(s.startTime).getTime();
-          return t >= s0 && t < s1;
-        });
-        const val = statsState.unit === 'time'
-          ? matched.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0)
-          : matched.length;
-        points.push({ label: (d === 1 || d % 5 === 0) ? String(d) : '', rawLabel: `${m + 1}/${d}`, value: val });
-      }
-    } else {
-      const y = cur.getFullYear();
-      title = `${y}年`;
-      for (let m = 0; m < 12; m++) {
-        const s0 = new Date(y, m, 1).getTime();
-        const s1 = new Date(y, m + 1, 1).getTime();
-        const matched = workSessions.filter((s) => {
-          const t = new Date(s.startTime).getTime();
-          return t >= s0 && t < s1;
-        });
-        const val = statsState.unit === 'time'
-          ? matched.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0)
-          : matched.length;
-        points.push({ label: `${m + 1}月`, rawLabel: `${m + 1}月`, value: val });
-      }
-    }
-
-    const periodSum = points.reduce((a, p) => a + p.value, 0);
-    const maxVal = Math.max(1, ...points.map((p) => p.value));
-
+    const {period,unit,currentDate} = statsState, now = new Date();
+    const {points,from,until,entries,work,rest,workCount,restCount} = C.stats(sessions,currentDate,period);
+    const counts = unit === 'count';
+    const label = ms => dateKey(new Date(ms)).replaceAll('-','/');
+    const title = period==='day' ? label(from) : period==='week' ? label(from)+' – '+label(until-1).slice(5) :
+      period==='month' ? label(from).slice(0,7) : label(from).slice(0,4)+' 年';
     $('stats-date-label').textContent = title;
-    $('stats-total-label').textContent = statsState.unit === 'time' ? formatDurationShort(periodSum) : `${periodSum} 次`;
-    $('stats-next').disabled = !canGoNextPeriod();
-
-    const chart = $('chart-box');
-    chart.innerHTML = '';
-    for (const pt of points) {
-      const col = document.createElement('div');
-      col.className = 'bar-col';
-      col.title = `${pt.rawLabel}: ${statsState.unit === 'time' ? pt.value + ' 分鐘' : pt.value + ' 次'}`;
-      const pct = pt.value > 0 ? Math.max(6, Math.round((pt.value / maxVal) * 100)) : 0;
-      col.innerHTML = `
-        <div class="bar-track">
-          <div class="bar-fill" style="height:${pct}%"></div>
-        </div>
-        <div class="bar-label">${pt.label}</div>
-      `;
-      chart.appendChild(col);
-    }
-
-    const totalCount = workSessions.length;
-    const totalMinutes = workSessions.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0);
-    const avg = totalCount > 0 ? Math.round(totalMinutes / totalCount) : 0;
-    const streak = calculateStreak(workSessions);
-
-    $('sum-sessions').textContent = String(totalCount);
-    $('sum-minutes').textContent = formatDurationShort(totalMinutes);
-    $('sum-avg').textContent = String(avg);
-    $('sum-streak').textContent = String(streak);
-
-    const listEl = $('session-list');
-    const recent = [...workSessions].sort((a, b) => new Date(b.startTime) - new Date(a.startTime)).slice(0, 15);
-    if (recent.length === 0) {
-      listEl.innerHTML = '<div style="font-size:13px;color:var(--text-secondary);text-align:center;padding:12px 0;">尚無專注紀錄</div>';
-    } else {
-      listEl.innerHTML = '';
-      for (const s of recent) {
-        const dt = new Date(s.startTime);
-        const dtStr = `${dt.getMonth() + 1}/${dt.getDate()} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
-        const dev = s.device || 'Mac';
-        const icon = /mac/i.test(dev) ? '💻' : '📱';
-        const row = document.createElement('div');
-        row.className = 'session-item';
-        row.innerHTML = `
-          <div>
-            <strong>${formatDurationShort(s.durationMinutes)}</strong>
-            <span style="color:var(--text-secondary);margin-left:8px;font-size:12px;">${dtStr}</span>
-          </div>
-          <span class="device-tag">${icon} ${dev}</span>
-        `;
-        listEl.appendChild(row);
+    $('stats-next').disabled = until > +now;
+    $('pick-date').max = dateKey(now);
+    $('pick-date').value = dateKey(currentDate);
+    document.querySelectorAll('[data-period]').forEach(btn=>btn.classList.toggle('active',btn.dataset.period===period));
+    $('period-work').textContent = counts ? workCount+' 次' : C.duration(work);
+    $('period-rest').textContent = counts ? restCount+' 次' : C.duration(rest);
+    $('period-ratio').textContent = rest ? '專注與休息比　'+(work/rest).toFixed(1)+' ∶ 1' : '';
+    const week = $('week-days');
+    week.hidden = period!=='day';
+    week.replaceChildren();
+    if (!week.hidden) {
+      for (const p of C.stats(sessions,currentDate,'week').points) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.classList.toggle('active',p.from===from);
+        btn.disabled = p.from > +now;
+        btn.innerHTML = p.label.slice(-1)+'<b>'+new Date(p.from).getDate()+'</b><i></i>';
+        btn.classList.toggle('logged',!!(p.work || p.rest));
+        btn.onclick=()=>chooseDate(new Date(p.from));
+        week.appendChild(btn);
       }
     }
+    const caption = $('chart-caption');
+    const chart = $('chart-box');
+    chart.replaceChildren();
+    const workKey = counts ? 'workCount' : 'work', restKey = counts ? 'restCount' : 'rest';
+    const max = Math.max(1,...points.map(p=>p[workKey]+p[restKey]));
+    const val = n => counts ? n+' 次' : C.duration(n);
+    caption.textContent = counts ? '每段只計入開始的時段。' : '點選直條查看該時段的專注和休息時間。';
+    for (const p of points) {
+      const btn = document.createElement('button');
+      btn.className = 'bar-col';
+      btn.type = 'button';
+      const a = p[workKey], b = p[restKey];
+      btn.title = p.name+'　專注 '+val(a)+'　休息 '+val(b);
+      btn.setAttribute('aria-label',btn.title);
+      btn.onclick = () => { caption.textContent = btn.title; };
+      btn.innerHTML = '<span class="bar-track"><span class="bar-work" style="height:'+100*a/max+'%"></span>'+
+        '<span class="bar-rest" style="height:'+100*b/max+'%"></span></span><span class="bar-label">'+p.label+'</span>';
+      chart.appendChild(btn);
+    }
+    const list = $('session-list');
+    list.replaceChildren();
+    if (!entries.length) list.textContent = '這段期間還沒有紀錄。';
+    for (const {record:s,seconds} of entries.slice(0,visibleRows)) {
+      const row = document.createElement('div');
+      row.className = 'session-item '+(s.isWorkSession?'work':'rest');
+      const dt = ms => (period==='day'?'':label(ms).slice(5)+' ')+new Date(ms).toTimeString().slice(0,8);
+      const start = Math.max(from,Date.parse(s.startTime)), end = Math.min(until,Date.parse(s.endTime));
+      const sub = dt(start)+' – '+(end===until && period==='day'?'24:00:00':dt(end));
+      row.innerHTML = '<div><strong>'+ (s.isWorkSession?'專注':'休息')+'</strong> '+escapeHtml(s.purpose || '')+
+        '<small>'+sub+'</small></div><div><b>'+C.duration(seconds)+'</b><small>'+escapeHtml(s.device || 'Mac')+'</small></div>';
+      list.appendChild(row);
+    }
+    if (entries.length > visibleRows) {
+      const more = document.createElement('button');
+      more.textContent = '顯示更多';
+      more.className = 'link-btn';
+      more.onclick = () => { visibleRows+=50; renderStats(); };
+      list.appendChild(more);
+    }
+    const all = sessions.filter(s=>s.isWorkSession);
+    const total = all.reduce((n,s)=>n+C.secs(s),0);
+    const breaks = sessions.reduce((n,s)=>n+(s.isWorkSession?0:C.secs(s)),0);
+    const days = new Set();
+    for (const s of all) {
+      const d = new Date(s.startTime);
+      const end = Date.parse(s.endTime);
+      days.add(dateKey(d));
+      d.setHours(0,0,0,0);
+      while (d.setDate(d.getDate()+1)<end) days.add(dateKey(d));
+    }
+    let streak = 0;
+    while (days.has(dateKey(now))) { streak++; now.setDate(now.getDate()-1); }
+    $('lifetime').textContent = '專注 '+C.duration(total)+'（'+all.length+' 段） · 休息 '+C.duration(breaks)+
+      ' · 平均專注 '+C.duration(Math.round(total/Math.max(1,all.length)))+' · 連續 '+streak+' 天';
+  }
+
+  function entryPreview() {
+    const a = Date.parse($('entry-start').value), b = Date.parse($('entry-end').value);
+    $('entry-span').textContent = b>a ? C.duration((b-a)/1000) : '—';
+    $('entry-error').textContent = '';
+  }
+  function openEntry() {
+    const date = new Date(statsState.currentDate);
+    date.setHours(12,0,0,0);
+    const now = Date.now();
+    const end = dateKey(date)===dateKey(new Date()) ? now : Math.min(now,+date);
+    $('entry-form').reset();
+    $('entry-start').value = localInput(end-1500000);
+    $('entry-end').value = localInput(end);
+    entryPreview();
+    $('entry-dialog').showModal();
+  }
+  function addEntry(e) {
+    e.preventDefault();
+    const a = Date.parse($('entry-start').value), b = Date.parse($('entry-end').value);
+    const error = $('entry-error');
+    if (!(a < b && b <= Date.now())) {
+      error.textContent = '請確認起迄日期，結束時間須晚於開始且不超過現在。';
+      return;
+    }
+    const p = C.current(timerState);
+    if ((p?.anchor!=null && b>p.anchor) || sessions.some(s=>Date.parse(s.startTime)<b && Date.parse(s.endTime)>a)) {
+      error.textContent = '這段時間跟現有紀錄或進行中的計時重疊。';
+      return;
+    }
+    const work = new FormData(e.target).get('type')==='work';
+    const entry = C.makeRecord(generateUUID(),a,b,work,deviceName(),$('entry-name').value);
+    try { saveSessions([entry]); }
+    catch { error.textContent = '無法寫入本機，請先確認剩餘空間。'; return; }
+    $('entry-dialog').close();
+    chooseDate(new Date(a));
+    renderTimer();
+    showToast('已補登'+(work?'專注':'休息')+' '+C.duration(entry.durationSeconds));
   }
 
   // ==============================
@@ -1957,255 +1161,13 @@
     return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
-  function renderSoundSettings() {
-    const card = $('sound-settings-card');
-    card.innerHTML = '';
-
-    const sortOrder = settings.voiceSortOrder || 'name_asc';
-    const allVoices = sortVoiceList(voiceMeta.voices || [], sortOrder);
-    const filteredVoices = selectedLibCategory === 'all'
-      ? allVoices
-      : allVoices.filter((v) => (v.category || 'other') === selectedLibCategory);
-    const dupCount = getDuplicateVoiceCount();
-
-    // 1. Personal Voice Library Manager with Category Filter Pills
-    const libBlock = document.createElement('div');
-    libBlock.className = 'setting-row';
-    libBlock.style.flexDirection = 'column';
-    libBlock.style.alignItems = 'stretch';
-
-    const pillsHtml = [
-      `<button class="cat-pill ${selectedLibCategory === 'all' ? 'active' : ''}" data-cat-filter="all" type="button">全部(${allVoices.length})</button>`,
-      ...VOICE_CATEGORIES.map((c) => {
-        const cnt = allVoices.filter((v) => (v.category || 'other') === c.id).length;
-        return `<button class="cat-pill ${selectedLibCategory === c.id ? 'active' : ''}" data-cat-filter="${c.id}" type="button">${c.short}${cnt > 0 ? `(${cnt})` : ''}</button>`;
-      })
-    ].join('');
-
-    const addBtnText = selectedLibCategory === 'all'
-      ? '＋ 批量上傳'
-      : `＋ 加到${getCategoryInfo(selectedLibCategory).short}`;
-
-    const voiceRowsHtml = filteredVoices.length === 0
-      ? `<div class="setting-desc" style="margin-top:8px;">${
-          selectedLibCategory === 'all'
-            ? '在 Mac 加入並分類的語音同步後會自動出現在這裡，也可直接從手機批量上傳。'
-            : `「${getCategoryInfo(selectedLibCategory).label}」目前尚無語音。`
-        }</div>`
-      : `<div class="voice-scroll">${filteredVoices.map((v) => {
-          const catOpts = VOICE_CATEGORIES.map(
-            (c) => `<option value="${c.id}" ${(v.category || 'other') === c.id ? 'selected' : ''}>${c.short}</option>`
-          ).join('');
-          return `
-            <div class="session-item" style="padding:7px 9px;gap:6px;">
-              <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
-                <button class="btn btn-secondary btn-sm" data-lib-play="${escapeHtml(v.id)}" type="button" style="padding:4px 7px;">▶</button>
-                <span style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(v.name)}</span>
-              </div>
-              <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                <select data-lib-cat="${escapeHtml(v.id)}" style="padding:3px 5px;font-size:11px;">${catOpts}</select>
-                <span style="font-size:10px;color:var(--text-secondary);">${formatBytes(v.sizeBytes)}</span>
-                <button class="btn btn-danger btn-sm" data-lib-del="${escapeHtml(v.id)}" type="button" style="padding:4px 7px;">✕</button>
-              </div>
-            </div>
-          `;
-        }).join('')}</div>`;
-
-    const sortOptsHtml = [
-      { id: 'name_asc', label: '排序：名稱 A→Z' },
-      { id: 'name_desc', label: '排序：名稱 Z→A' },
-      { id: 'newest', label: '排序：最新加入' },
-      { id: 'oldest', label: '排序：最早加入' }
-    ]
-      .map((o) => `<option value="${o.id}" ${sortOrder === o.id ? 'selected' : ''}>${o.label}</option>`)
-      .join('');
-
-    libBlock.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <div class="setting-label">🎙 我的語音庫（${allVoices.length}）</div>
-        <button id="btn-lib-add" class="btn btn-primary btn-sm" type="button">${addBtnText}</button>
-        <input id="lib-file-input" class="hidden-file" type="file" multiple accept="audio/*,.mp3,.wav,.m4a,.aiff,.ogg" />
-      </div>
-      <div class="cat-pills">${pillsHtml}</div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;">
-        <select id="sel-lib-sort" style="padding:5px 8px;font-size:12px;">${sortOptsHtml}</select>
-        ${dupCount > 0 ? `<button id="btn-lib-dedup" class="btn btn-secondary btn-sm" type="button" style="color:var(--amber);padding:5px 9px;font-size:12px;">✨ 一鍵去重(${dupCount})</button>` : ''}
-      </div>
-      ${voiceRowsHtml}
-    `;
-    card.appendChild(libBlock);
-
-    libBlock.querySelector('#sel-lib-sort').addEventListener('change', (e) => {
-      settings.voiceSortOrder = e.target.value;
-      saveSettings();
-      renderSoundSettings();
-    });
-    const dedupBtn = libBlock.querySelector('#btn-lib-dedup');
-    if (dedupBtn) {
-      dedupBtn.addEventListener('click', () => removeDuplicateVoices());
-    }
-
-    libBlock.querySelector('#btn-lib-add').addEventListener('click', () => {
-      libBlock.querySelector('#lib-file-input').click();
-    });
-    libBlock.querySelector('#lib-file-input').addEventListener('change', (e) => {
-      importVoiceFilesFromInput(e.target.files, selectedLibCategory);
-      e.target.value = '';
-    });
-    libBlock.querySelectorAll('[data-cat-filter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        selectedLibCategory = btn.getAttribute('data-cat-filter');
-        renderSoundSettings();
-      });
-    });
-    libBlock.querySelectorAll('[data-lib-play]').forEach((btn) => {
-      btn.addEventListener('click', () => playVoiceById(btn.getAttribute('data-lib-play')));
-    });
-    libBlock.querySelectorAll('[data-lib-cat]').forEach((sel) => {
-      sel.addEventListener('change', (e) => {
-        updateVoiceCategory(e.target.getAttribute('data-lib-cat'), e.target.value);
-      });
-    });
-    libBlock.querySelectorAll('[data-lib-del]').forEach((btn) => {
-      btn.addEventListener('click', () => deleteVoiceFromLibrary(btn.getAttribute('data-lib-del')));
-    });
-
-    // 2. 5-slot dropdowns (🎲 Random Personal Voices / 🎙 Single Voice / 🔔 Classic Built-in)
-    for (const ev of SOUND_EVENTS) {
-      const curVal = settings.sounds[ev.key] || ev.defaultSound;
-      const isCustomRand = curVal === RANDOM_CUSTOM_VALUE;
-      const poolIds = getValidPoolIds(ev.key);
-
-      const row = document.createElement('div');
-      row.className = 'setting-row';
-      row.style.flexDirection = 'column';
-      row.style.alignItems = 'stretch';
-
-      let randomGroup = '';
-      if (allVoices.length > 0) {
-        const catRandOpts = VOICE_CATEGORIES
-          .map((c) => {
-            const cnt = allVoices.filter((v) => (v.category || 'other') === c.id).length;
-            if (cnt === 0) return '';
-            const val = `random:cat:${c.id}`;
-            return `<option value="${val}" ${curVal === val ? 'selected' : ''}>🎲 僅「${c.label}」隨機 (${cnt}句)</option>`;
-          })
-          .join('');
-        randomGroup = `
-          <optgroup label="🎲 隨機抽播（僅我的語音）">
-            <option value="${RANDOM_ALL_VALUE}" ${curVal === RANDOM_ALL_VALUE ? 'selected' : ''}>🎲 全部我的語音隨機 (${allVoices.length}句)</option>
-            ${catRandOpts}
-            <option value="${RANDOM_CUSTOM_VALUE}" ${isCustomRand ? 'selected' : ''}>🎲 自訂隨機清單 (已選${poolIds.length}句)</option>
-          </optgroup>
-        `;
-      }
-
-      const singleVoiceGroup = allVoices.length > 0
-        ? `<optgroup label="🎙 指定單一語音">${allVoices.map((v) => {
-            const cShort = getCategoryInfo(v.category || 'other').short;
-            return `<option value="voice:${escapeHtml(v.id)}" ${curVal === `voice:${v.id}` ? 'selected' : ''}>🎙 [${cShort}] ${escapeHtml(v.name)}</option>`;
-          }).join('')}</optgroup>`
-        : '';
-
-      const builtinGroup = `<optgroup label="🔔 經典內建音效">${BUILTIN_SOUNDS.map(
-        (s) => `<option value="${s.id}" ${curVal === s.id ? 'selected' : ''}>${s.label}</option>`
-      ).join('')}</optgroup>`;
-
-      const showPool = isCustomRand && expandedCustomPoolSlots.has(ev.key);
-      const poolHtml = showPool ? `
-        <div class="pool-box">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-            <span style="font-size:11px;color:var(--text-secondary);">勾選「${ev.title}」要隨機抽播的語音（已選 ${poolIds.length} 句）</span>
-            <div style="display:flex;gap:6px;">
-              <button class="btn btn-secondary btn-sm" data-pool-all="${ev.key}" type="button" style="padding:3px 7px;font-size:11px;">全選</button>
-              <button class="btn btn-secondary btn-sm" data-pool-clear="${ev.key}" type="button" style="padding:3px 7px;font-size:11px;">清空</button>
-            </div>
-          </div>
-          <div class="voice-scroll" style="max-height:140px;margin-top:2px;">
-            ${allVoices.map((v) => {
-              const checked = poolIds.includes(v.id);
-              const cShort = getCategoryInfo(v.category || 'other').short;
-              return `
-                <label class="pool-check-item">
-                  <input type="checkbox" data-pool-toggle="${ev.key}" data-voice-id="${escapeHtml(v.id)}" ${checked ? 'checked' : ''} />
-                  <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">[${cShort}] ${escapeHtml(v.name)}</span>
-                </label>
-              `;
-            }).join('')}
-          </div>
-        </div>
-      ` : '';
-
-      row.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <div class="setting-info">
-            <div class="setting-label">${ev.title}</div>
-            <div class="setting-desc">${ev.desc}</div>
-          </div>
-          <div class="sound-controls">
-            ${isCustomRand ? `<button class="btn btn-secondary btn-sm" data-pool-expand="${ev.key}" type="button">${showPool ? '收起' : '勾選'}</button>` : ''}
-            <select data-sound-select="${ev.key}" style="max-width:155px;">${randomGroup}${singleVoiceGroup}${builtinGroup}</select>
-            <button class="btn btn-secondary btn-sm" data-sound-preview="${ev.key}" type="button" title="隨機模式下連點可聽不同語音">▶</button>
-          </div>
-        </div>
-        ${poolHtml}
-      `;
-      card.appendChild(row);
-    }
-
-    card.querySelectorAll('[data-sound-select]').forEach((sel) => {
-      sel.addEventListener('change', (e) => {
-        const key = e.target.getAttribute('data-sound-select');
-        const val = e.target.value;
-        settings.sounds[key] = val;
-        settings.selectionsUpdatedAt = new Date().toISOString();
-        if (val === RANDOM_CUSTOM_VALUE) expandedCustomPoolSlots.add(key);
-        else expandedCustomPoolSlots.delete(key);
-        saveSettings();
-        renderSoundSettings();
-        playEventSound(key);
-        if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
-      });
-    });
-
-    card.querySelectorAll('[data-sound-preview]').forEach((btn) => {
-      btn.addEventListener('click', () => playEventSound(btn.getAttribute('data-sound-preview')));
-    });
-
-    card.querySelectorAll('[data-pool-expand]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.getAttribute('data-pool-expand');
-        if (expandedCustomPoolSlots.has(key)) expandedCustomPoolSlots.delete(key);
-        else expandedCustomPoolSlots.add(key);
-        renderSoundSettings();
-      });
-    });
-
-    card.querySelectorAll('[data-pool-toggle]').forEach((cb) => {
-      cb.addEventListener('change', (e) => {
-        toggleVoiceInCustomPool(e.target.getAttribute('data-pool-toggle'), e.target.getAttribute('data-voice-id'));
-      });
-    });
-
-    card.querySelectorAll('[data-pool-all]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        setCustomPoolIds(btn.getAttribute('data-pool-all'), allVoices.map((v) => v.id));
-      });
-    });
-
-    card.querySelectorAll('[data-pool-clear]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        setCustomPoolIds(btn.getAttribute('data-pool-clear'), []);
-      });
-    });
-  }
-
   function applyTheme() {
     document.body.classList.remove('theme-auto', 'theme-dark', 'theme-light');
     document.body.classList.add(`theme-${settings.theme || 'auto'}`);
   }
 
   function hydrateSettingsUI() {
+    $('set-auto-rest').checked = settings.autoRest;
     $('set-work-min').value = settings.workMinutes;
     $('set-break-min').value = settings.breakMinutes;
     $('set-stopwatch').checked = Boolean(settings.stopwatchMode);
@@ -2228,7 +1190,7 @@
     $('set-device-name').value = syncConfig.deviceName || detectDefaultDeviceName();
 
     if (syncConfig.enabled && syncConfig.token) {
-      setSyncPill('synced', `雲端 (${sessions.length})`);
+      if (!syncing && !syncingLast) setSyncPill('', '待同步');
     } else {
       setSyncPill('', '本機模式');
     }
@@ -2236,149 +1198,167 @@
     renderModePresets();
   }
 
+  function openPage(name, scrollTo) {
+    document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+    document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='page-'+name));
+    if (name==='stats') {
+      renderStats();
+      if (!syncing && syncingLast+30000<Date.now() && syncConfig.enabled) syncWithCloud(true);
+    }
+    if (name==='timer') renderTimer();
+    if (scrollTo) $(scrollTo).scrollIntoView({block:'start'});
+    else window.scrollTo(0,0);
+  }
+
   function bindEvents() {
-    document.querySelectorAll('.tab-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.getAttribute('data-tab');
-        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-        document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${tab}`));
-        if (tab === 'stats') {
-          renderStats();
-          if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
-        }
-      });
-    });
-
-    $('quick-mode-select').addEventListener('change', (e) => {
-      if (e.target.value) applyModePreset(e.target.value);
-    });
-    $('mode-work').addEventListener('click', () => resetTimer('work'));
-    $('mode-break').addEventListener('click', () => resetTimer('break'));
-    $('btn-toggle').addEventListener('click', () => (timerState.running ? pauseTimer() : startTimer()));
-    $('btn-finish-stopwatch').addEventListener('click', () => finishStopwatchSession());
-    $('btn-reset').addEventListener('click', () => resetTimer(timerState.mode));
-    $('btn-skip-micro').addEventListener('click', () => endMicroBreak(false));
-    $('btn-test-micro').addEventListener('click', () => {
-      unlockAudioElements();
-      triggerMicroBreak(Date.now());
-      if (!timerState.running) {
-        const previewEnd = Date.now() + settings.microBreakSeconds * 1000;
-        const previewHandle = setInterval(() => {
-          if (!timerState.inMicroBreak) {
-            clearInterval(previewHandle);
-            return;
-          }
-          const left = Math.ceil((previewEnd - Date.now()) / 1000);
-          if (left <= 0) {
-            clearInterval(previewHandle);
-            endMicroBreak(true);
-          } else {
-            $('micro-countdown').textContent = String(left);
-            $('state-label').textContent = `微休息試跑中：${left} 秒`;
-          }
-        }, 250);
+    document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>openPage(b.dataset.tab));
+    $('quick-mode-select').onchange = e=>applyModePreset(e.target.value);
+    $('show-today').onclick = () => { chooseDate(new Date()); openPage('stats'); };
+    $('open-voices').onclick = () => openPage('settings','sound-settings-card');
+    $('mode-work').onclick = () => selectTimer(false);
+    $('mode-up').onclick = () => selectTimer(true);
+    $('mode-break').onclick = () => openDuration(true);
+    $('time-range').onclick = $('edit-duration').onclick = () => openDuration(false);
+    $('cancel-duration').onclick = () => $('duration-dialog').close();
+    $('duration-form').onsubmit = e => {
+      e.preventDefault();
+      const n = Number($('duration').value);
+      $('duration-dialog').close();
+      if (choosingRest) startRest(n*60);
+      else setMinutes(n);
+    };
+    for (const [id,n] of [['time-minus',-5],['time-plus',5]]) {
+      $(id).onclick = () => C.current(timerState) ? run('adjust',{delta:n*60}) : setMinutes(settings.workMinutes+n);
+    }
+    $('btn-toggle').onclick = () => C.running(timerState) ? pauseTimer() : startTimer();
+    $('btn-rest').onclick = () => {
+      if (C.canResume(timerState)) { unlockAudioElements(); run('resume'); }
+      else openDuration(true);
+    };
+    $('btn-finish').onclick = () => run('finish');
+    $('btn-reset').onclick = () => {
+      if (C.current(timerState)) {
+        if (!confirm('要重設計時嗎？只會捨棄上次開始或繼續後尚未儲存的時段，之前的紀錄會保留。')) return;
+        saveClock(C.blank());
+        resumeRuntime();
       }
-    });
-
-    document.querySelectorAll('#period-segment .seg-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('#period-segment .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
-        statsState.period = btn.getAttribute('data-period');
-        renderStats();
-      });
-    });
-    $('stats-unit').addEventListener('change', (e) => {
-      statsState.unit = e.target.value;
+      $('purpose').value = '';
+      endMicroBreak();
+      stopChime();
+      renderTimer();
+    };
+    $('btn-skip-micro').onclick = () => endMicroBreak();
+    $('btn-test-micro').onclick = () => {
+      if (timerState.microEnd || previewEnd) return endMicroBreak();
+      if (timerState.rest) return;
+      unlockAudioElements();
+      playEventSound('microBreakStart',true);
+      previewEnd = Date.now()+1000*settings.microBreakSeconds;
+      resumeRuntime();
+    };
+    document.querySelectorAll('[data-period]').forEach(b=>b.onclick=()=>{
+      statsState.period=b.dataset.period;
+      visibleRows=25;
       renderStats();
     });
-    $('stats-prev').addEventListener('click', () => navigatePeriod(-1));
-    $('stats-next').addEventListener('click', () => {
-      if (canGoNextPeriod()) navigatePeriod(1);
-    });
-    $('btn-stats-sync').addEventListener('click', () => syncWithCloud(false));
-    $('top-sync-btn').addEventListener('click', () => {
+    $('stats-unit').onchange = e => { statsState.unit=e.target.value; renderStats(); };
+    $('stats-prev').onclick = () => navigatePeriod(-1);
+    $('stats-next').onclick = () => navigatePeriod(1);
+    $('stats-today').onclick = () => chooseDate(new Date());
+    $('pick-date').onchange = e => { if (e.target.value && e.target.validity.valid) chooseDate(new Date(e.target.value+'T00:00')); };
+    $('btn-add').onclick = openEntry;
+    $('entry-start').oninput = $('entry-end').oninput = entryPreview;
+    for (const [id,n] of [['entry-minus',-10],['entry-plus',10]]) {
+      $(id).onclick = () => {
+        const end = Date.parse($('entry-end').value);
+        if (Number.isFinite(end)) $('entry-end').value = localInput(end+n*60000);
+        entryPreview();
+      };
+    }
+    $('cancel-entry').onclick = () => $('entry-dialog').close();
+    $('entry-form').onsubmit = addEntry;
+    $('btn-stats-sync').onclick = $('top-sync-btn').onclick = () => {
       if (syncConfig.enabled && syncConfig.token) syncWithCloud(false);
-      else document.querySelector('.tab-btn[data-tab="settings"]').click();
-    });
+      else openPage('settings','sync-heading');
+    };
 
     $('set-work-min').addEventListener('change', (e) => {
-      settings.workMinutes = Math.max(1, Math.min(240, parseInt(e.target.value, 10) || 90));
+      settings.workMinutes = Math.max(1, Math.min(1440, parseInt(e.target.value, 10) || 90));
       e.target.value = settings.workMinutes;
       saveSettings();
       markManualParameterEdit();
-      if (!timerState.running && timerState.mode === 'work') resetTimer('work');
+      renderTimer();
     });
     $('set-break-min').addEventListener('change', (e) => {
-      settings.breakMinutes = Math.max(1, Math.min(120, parseInt(e.target.value, 10) || 20));
+      settings.breakMinutes = Math.max(1, Math.min(1440, parseInt(e.target.value, 10) || 20));
       e.target.value = settings.breakMinutes;
       saveSettings();
       markManualParameterEdit();
-      if (!timerState.running && timerState.mode === 'break') resetTimer('break');
+      renderTimer();
     });
-    $('set-stopwatch').addEventListener('change', (e) => {
-      settings.stopwatchMode = e.target.checked;
+    $('set-stopwatch').addEventListener('change', (e) => selectTimer(e.target.checked));
+    $('set-auto-rest').addEventListener('change', e => {
+      settings.autoRest = e.target.checked;
       saveSettings();
-      const workRow = $('row-work-min');
-      if (workRow) workRow.classList.toggle('dimmed', settings.stopwatchMode);
-      markManualParameterEdit();
-      resetTimer('work');
     });
     $('set-prompt-enabled').addEventListener('change', (e) => {
       settings.promptEnabled = e.target.checked;
       saveSettings();
       markManualParameterEdit();
-      renderTimer();
+      refreshPrompt();
     });
     $('set-min-interval').addEventListener('change', (e) => {
       settings.minInterval = Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 3));
+      e.target.value = settings.minInterval;
       if (settings.minInterval > settings.maxInterval) {
         settings.maxInterval = settings.minInterval;
         $('set-max-interval').value = settings.maxInterval;
       }
       saveSettings();
       markManualParameterEdit();
-      renderTimer();
+      refreshPrompt();
     });
     $('set-max-interval').addEventListener('change', (e) => {
       settings.maxInterval = Math.max(settings.minInterval, Math.min(60, parseInt(e.target.value, 10) || 5));
       e.target.value = settings.maxInterval;
       saveSettings();
       markManualParameterEdit();
-      renderTimer();
+      refreshPrompt();
     });
     $('set-algorithm').addEventListener('change', (e) => {
       settings.promptAlgorithm = e.target.value;
       saveSettings();
       markManualParameterEdit();
-      renderTimer();
+      refreshPrompt();
     });
     $('set-micro-sec').addEventListener('change', (e) => {
       settings.microBreakSeconds = Math.max(3, Math.min(120, parseInt(e.target.value, 10) || 10));
       e.target.value = settings.microBreakSeconds;
       saveSettings();
       markManualParameterEdit();
-      renderTimer();
+      refreshPrompt();
     });
     $('set-blackout').addEventListener('change', (e) => {
       settings.blackoutEnabled = e.target.checked;
+      renderTimer();
       saveSettings();
     });
     $('set-keepalive').addEventListener('change', (e) => {
       settings.keepaliveEnabled = e.target.checked;
       saveSettings();
-      if (timerState.running) {
+      if (C.running(timerState)) {
         settings.keepaliveEnabled ? startKeepalive() : stopKeepalive();
       }
     });
     $('set-ambient-type').addEventListener('change', (e) => {
       settings.ambientType = e.target.value;
       saveSettings();
-      if (timerState.running && settings.keepaliveEnabled) startKeepalive();
+      if (C.running(timerState) && settings.keepaliveEnabled) startKeepalive();
     });
     $('set-wakelock').addEventListener('change', (e) => {
       settings.wakeLockEnabled = e.target.checked;
       saveSettings();
-      if (timerState.running) {
+      if (C.running(timerState)) {
         settings.wakeLockEnabled ? requestWakeLockIfNeeded() : releaseWakeLock();
       }
     });
@@ -2390,6 +1370,11 @@
 
     $('set-sync-enabled').addEventListener('change', (e) => {
       syncConfig.enabled = e.target.checked;
+      if (syncConfig.enabled && syncConfig.token) enqueueSync();
+      else if (!syncConfig.enabled) {
+        clearTimeout(syncTimer);
+        $('sync-status-text').textContent = '已關閉自動同步，本機資料會保留。';
+      }
       saveSyncConfig();
       hydrateSettingsUI();
     });
@@ -2420,23 +1405,6 @@
       }
     });
 
-    $('btn-add-demo').addEventListener('click', () => {
-      const now = Date.now();
-      sessions.push({
-        id: generateUUID(),
-        startTime: new Date(now - 60 * 1000).toISOString(),
-        endTime: new Date(now).toISOString(),
-        durationMinutes: 1,
-        isWorkSession: true,
-        device: syncConfig.deviceName || detectDefaultDeviceName()
-      });
-      saveSessions();
-      renderTimer();
-      renderStats();
-      showToast('已寫入 1 分鐘測試紀錄');
-      if (syncConfig.enabled && syncConfig.token) syncWithCloud(false);
-    });
-
     $('btn-export-json').addEventListener('click', () => {
       const blob = new Blob(
         [JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), sessions }, null, 2)],
@@ -2459,8 +1427,7 @@
         const parsed = JSON.parse(await file.text());
         const arr = Array.isArray(parsed) ? parsed : parsed.sessions;
         if (!Array.isArray(arr)) throw new Error('JSON 內找不到 sessions 陣列');
-        sessions = mergeSessions(sessions, arr);
-        saveSessions();
+        saveSessions(mergeSessions(sessions, arr));
         renderTimer();
         renderStats();
         showToast(`✅ 已匯入並合併，共 ${sessions.length} 筆紀錄`);
@@ -2470,26 +1437,59 @@
     });
   }
 
-  function checkUrlHashImport() {
-    if (location.hash && location.hash.startsWith('#sync=')) {
-      const b64 = decodeURIComponent(location.hash.slice('#sync='.length));
-      if (applyConfigCode(b64)) {
-        history.replaceState(null, '', location.pathname + location.search);
-      }
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(()=>{});
+  }
+  keepaliveAudio.addEventListener('timeupdate',()=>{ if (C.running(timerState)) onTick(); });
+  keepaliveAudio.addEventListener('pause',()=>{
+    if (C.running(timerState) && settings.keepaliveEnabled) updateKeepaliveBadge('背景音軌已暫停',false);
+  });
+  window.addEventListener('online',()=>enqueueSync(150));
+  window.addEventListener('storage',e=>{
+    if (e.key===STORAGE_SESSIONS) {
+      sessions = loadJSON(STORAGE_SESSIONS,sessions);
+      if ($('page-stats').classList.contains('active')) renderStats();
+      renderTimer();
     }
-  }
-
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
-  }
-
+    if (e.key===STORAGE_SETTINGS) {
+      Object.assign(settings,loadJSON(STORAGE_SETTINGS,settings));
+      hydrateSettingsUI();
+      renderTimer();
+      renderSoundSettings();
+    }
+    if (e.key===STORAGE_VOICE_META) {
+      Object.assign(voiceMeta,loadJSON(STORAGE_VOICE_META,voiceMeta));
+      initVoiceLibrary();
+    }
+    if (e.key===STORAGE_CLOCK) {
+      timerState = loadJSON(STORAGE_CLOCK,C.blank());
+      resumeRuntime();
+    }
+  });
+  document.addEventListener('visibilitychange',()=>{
+    if (document.visibilityState!=='visible') return;
+    timerState = loadJSON(STORAGE_CLOCK,timerState);
+    onTick();
+    if (C.running(timerState)) {
+      requestWakeLockIfNeeded();
+      if (settings.keepaliveEnabled && keepaliveAudio.paused) startKeepalive();
+    }
+    renderTimer();
+    if (!syncing && Date.now()-syncingLast>60000) enqueueSync(250);
+  });
   hydrateSettingsUI();
   bindEvents();
-  initVoiceLibrary();
-  renderTimer();
-  renderStats();
-  checkUrlHashImport();
-  if (syncConfig.enabled && syncConfig.token) {
-    syncWithCloud(true);
-  }
+  onTick();
+  resumeRuntime();
+  initVoiceLibrary().then(()=>{
+    if (location.hash.startsWith('#sync=')) {
+      const raw = location.hash.slice(6);
+      history.replaceState(null,'',location.pathname+location.search);
+      if (confirm('要匯入網址中的配置碼並同步本機紀錄與語音嗎？請只使用自己建立的配置碼。')) {
+        try { if (applyConfigCode(decodeURIComponent(raw))) return; } catch {}
+        showToast('無法匯入配置碼');
+      }
+    }
+    if (syncConfig.enabled && syncConfig.token) syncWithCloud(true);
+  });
 })();
